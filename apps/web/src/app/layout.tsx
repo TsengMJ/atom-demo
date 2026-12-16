@@ -3,7 +3,7 @@ import "./globals.css";
 
 export const metadata: Metadata = {
   title: "Relay",
-  description: "Harness + Cursor app builder demo",
+  description: "Relay — turn an idea into an interactive preview",
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {

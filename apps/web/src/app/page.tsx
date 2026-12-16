@@ -48,7 +48,7 @@ export default function DashboardPage() {
           </div>
           <h1 className="text-3xl font-semibold tracking-tight">Projects</h1>
           <p className="mt-2 text-sm text-neutral-500">
-            New project → workspace; first message = idea. No invite gate.
+            New project → centered chat + starters. Agent decides which messages are ideas.
           </p>
         </div>
         <button
@@ -65,28 +65,51 @@ export default function DashboardPage() {
       ) : (
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {projects.map((p) => (
-            <button
+            <div
               key={p.id}
-              type="button"
-              onClick={() => router.push(`/projects/${p.id}`)}
-              className="rounded-2xl border border-neutral-200 bg-white p-4 text-left shadow-sm hover:border-neutral-300"
+              className="group relative rounded-2xl border border-neutral-200 bg-white p-4 text-left shadow-sm hover:border-neutral-300"
             >
-              <span
-                className={`inline-flex rounded-full px-2 py-0.5 text-[11px] font-semibold ${
-                  p.status === "ready"
-                    ? "bg-green-50 text-green-700"
-                    : p.status === "awaiting_confirm"
-                      ? "bg-amber-50 text-amber-700"
-                      : p.status === "failed"
-                        ? "bg-red-50 text-red-700"
-                        : "bg-neutral-100 text-neutral-500"
-                }`}
+              <button
+                type="button"
+                onClick={() => router.push(`/projects/${p.id}`)}
+                className="w-full text-left"
               >
-                {p.status}
-              </span>
-              <h3 className="mt-3 text-base font-semibold">{p.title || "Untitled"}</h3>
-              <p className="mt-1 text-xs text-neutral-500">{new Date(p.updated_at).toLocaleString()}</p>
-            </button>
+                <span
+                  className={`inline-flex rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                    p.status === "ready"
+                      ? "bg-green-50 text-green-700"
+                      : p.status === "awaiting_confirm"
+                        ? "bg-amber-50 text-amber-700"
+                        : p.status === "failed"
+                          ? "bg-red-50 text-red-700"
+                          : "bg-neutral-100 text-neutral-500"
+                  }`}
+                >
+                  {p.status}
+                </span>
+                <h3 className="mt-3 text-base font-semibold">{p.title || "Untitled"}</h3>
+                <p className="mt-1 text-xs text-neutral-500">{new Date(p.updated_at).toLocaleString()}</p>
+              </button>
+              <button
+                type="button"
+                aria-label={`Delete ${p.title || "project"}`}
+                title="Delete project"
+                className="absolute right-2 top-2 rounded-md px-2 py-1 text-xs font-medium text-neutral-400 opacity-0 hover:bg-red-50 hover:text-red-600 group-hover:opacity-100 focus:opacity-100"
+                onClick={async (e) => {
+                  e.stopPropagation();
+                  if (!confirm(`Delete “${p.title || "Untitled"}”? This cannot be undone.`)) return;
+                  const res = await fetch(`/api/projects/${p.id}`, { method: "DELETE" });
+                  if (!res.ok) {
+                    const data = await res.json().catch(() => ({}));
+                    alert(data.error?.message || "Delete failed");
+                    return;
+                  }
+                  await refresh();
+                }}
+              >
+                Delete
+              </button>
+            </div>
           ))}
           <button
             type="button"

@@ -19,13 +19,36 @@ export type ScopeSummary = {
   title: string;
 };
 
+export * from "./intent";
+export {
+  detectIdeaKind,
+  isScopeConfirmPhrase,
+  buildClarifyQuestions,
+  mikeClarifyOpener,
+  buildMockAgentClarify,
+  buildScopeFromConversation,
+  parseClarifyAgentJson,
+} from "./clarify";
+export type { IdeaKind } from "./clarify";
+export { viteReactScaffold } from "./vite-react-scaffold";
+export { nodeBackendScaffold } from "./node-backend-scaffold";
+export {
+  DEFAULT_FRONTEND,
+  DEFAULT_BACKEND,
+  resolveProductStack,
+  defaultStackScopeLines,
+  stackPolicyForPrompt,
+} from "./stack";
+export type { DetectedStack } from "./stack";
+
+import { buildScopeFromConversation } from "./clarify";
+import { viteReactScaffold } from "./vite-react-scaffold";
+import { nodeBackendScaffold } from "./node-backend-scaffold";
+import { resolveProductStack } from "./stack";
+
+/** Fallback scope seed from idea alone (no clarify turns yet). */
 export function buildScopeFromIdea(idea: string): ScopeSummary {
-  const title = idea.trim().slice(0, 40) || "Untitled app";
-  return {
-    title,
-    build: ["核心互動流程", "資料持久化", "乾淨單頁 UI"],
-    skip: ["登入／帳號", "即時多人協作", "原生行動 App"],
-  };
+  return buildScopeFromConversation(idea, []);
 }
 
 export function mikeDecomposeMessage(scope: ScopeSummary): {
@@ -33,42 +56,60 @@ export function mikeDecomposeMessage(scope: ScopeSummary): {
   activity: ActivityStep[];
 } {
   return {
-    body: `已釐清最小可行範圍「${scope.title}」。進入實現前請確認（唯一人工門檻）。`,
+    body: `目前草稿範圍「${scope.title}」。將實作：${scope.build.join("、")}。刻意不做：${scope.skip.join("、")}。若要改請直接說；確認後回「確認開始建置」。`,
     activity: [
       {
-        text: "解析構想關鍵實體與主流程。",
+        text: "依對話整理 scope.md。",
         action: { label: "Wrote artifact scope.md", more: 1 },
-      },
-      {
-        text: `將實作：${scope.build.join("、")}。刻意不做：${scope.skip.join("、")}。`,
       },
     ],
   };
 }
 
+/** Mock / seed: full-stack product — React frontend + Node backend (unless constrained). */
 export function mockImplementWorkspace(params: {
   workspacePath: string;
   idea: string;
   projectId: string;
 }): { files: Record<string, string>; assetNote: string } {
+  const stack = resolveProductStack(params.idea);
   const files: Record<string, string> = {
-    "AGENTS.md": `# Relay project rules
-When you need icons/logos/images, run:
-\`npx relay-asset-gen --project ${params.projectId} --prompt "..." --filename icon.png\`
-Do not invent broken external image URLs.
-`,
-    "frontend/src/store.ts": `export type Todo = { id: string; title: string; done: boolean };
-export function loadTodos(): Todo[] {
-  try { return JSON.parse(localStorage.getItem("relay.todos") || "[]"); } catch { return []; }
-}
-export function saveTodos(items: Todo[]) {
-  localStorage.setItem("relay.todos", JSON.stringify(items));
-}
-`,
-    "frontend/src/app.tsx": `// Generated app shell for: ${params.idea.replace(/\n/g, " ").slice(0, 120)}
-export function App() { return null }
-`,
-    "README.md": `# Generated app\n\nIdea: ${params.idea}\n`,
+    ...viteReactScaffold({
+      idea: params.idea,
+      projectId: params.projectId,
+    }),
   };
+
+  if (stack.backend !== "none") {
+    if (stack.backend === "Node.js" || !stack.userConstrained) {
+      Object.assign(
+        files,
+        nodeBackendScaffold({
+          idea: params.idea,
+          projectId: params.projectId,
+        })
+      );
+    }
+  }
+
+  files["AGENTS.md"] = `# Relay project rules
+
+## Product goal
+Ship a **real product** the user can run and iterate — not a static HTML demo or fake shell.
+
+## Default stack (unless user constrained)
+- Frontend: **React** (Vite + TypeScript) in \`frontend/\`
+- Backend: **Node.js** (Express) in \`backend/\`
+
+Detected for this idea: frontend=${stack.frontend}, backend=${stack.backend}.
+
+## Must
+- Implement domain UI in React (\`frontend/src/\`).
+- Persist via the Node API (\`backend/\`) — not only Relay preview-data or localStorage.
+- \`cd frontend && npm install && npm run build\` must succeed.
+- \`cd backend && npm install && npm start\` must succeed.
+- Do **not** treat \`preview.html\` as the product.
+`;
+
   return { files, assetNote: "Call relay-asset-gen for icon.png" };
 }

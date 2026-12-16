@@ -53,9 +53,12 @@ export type Asset = {
   project_id: string;
   filename: string;
   media_type: string;
+  /** higgsfield | huggingface | cursor | user | system */
   source: string;
   prompt?: string | null;
   path: string;
+  /** When true, must be labeled mock/fallback — never claim Higgsfield success */
+  mock?: boolean;
   created_at: string;
 };
 

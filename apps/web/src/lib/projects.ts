@@ -4,11 +4,31 @@ import { createHash } from "node:crypto";
 import { ulid } from "ulid";
 import { config } from "./config";
 import { publish } from "./sse";
-import { buildScopeFromIdea, mikeDecomposeMessage, mockImplementWorkspace } from "@relay/harness";
-import { runWithRetry, type RunnerEvent } from "@relay/cursor-runner";
+import {
+  buildScopeFromIdea,
+  buildScopeFromConversation,
+  classifyIdeaIntent,
+  isScopeConfirmPhrase,
+  buildMockAgentClarify,
+  mockImplementWorkspace,
+  parseClarifyAgentJson,
+  stackPolicyForPrompt,
+  resolveProductStack,
+  type ScopeSummary,
+} from "@relay/harness";
+import { runWithRetry, executeCursorCliAttempt, type RunnerEvent } from "@relay/cursor-runner";
 import { generateImage } from "@relay/asset-gen";
 import { loadDb, withDb, type Project, type ChatMessage, type Asset } from "./store";
 import { assertInsideWorkspace, safeBasename } from "./paths";
+import { getAssetPipelineReadiness } from "./asset-pipeline";
+import { clientIp, tryAcquireRunSlot } from "./rate-limit";
+import { buildFrontendApp, hasFrontendDist } from "./frontend-build";
+
+/** Optional request context for concurrency limits when confirming via chat */
+let lastRequestForLimits: Request | null = null;
+export function setMessageRequestContext(req: Request | null) {
+  lastRequestForLimits = req;
+}
 
 export type ProjectRow = Project;
 
@@ -64,11 +84,25 @@ export function getProjectByShare(token: string): ProjectRow | undefined {
 }
 
 function hasSuccessfulPreview(projectId: string): boolean {
+  const project = getProject(projectId);
+  if (project && hasFrontendDist(project.workspace_path)) return true;
   const row = loadDb().preview_app_data.find((p) => p.project_id === projectId);
   if (!row) return false;
   try {
     const data = JSON.parse(row.payload_json);
-    return Array.isArray(data.todos) ? data.todos.length > 0 : Object.keys(data).length > 0;
+    if (!data || typeof data !== "object") return false;
+    // Todo seed alone is not "product ready" unless idea is actually a todo app
+    if (data.kind === "todo") {
+      const idea = getProject(projectId)?.idea || "";
+      return detectPreviewKind(idea) === "todo" && Array.isArray(data.todos) && data.todos.length > 0;
+    }
+    if (data.kind === "game" && typeof data.score === "number") return true;
+    if (data.kind === "app" && data.title) return true;
+    if (Array.isArray(data.products) && data.products.length > 0) return true;
+    if (Array.isArray(data.works) && data.works.length > 0) return true;
+    if (Array.isArray(data.bookings)) return true;
+    if (data.kind && data.kind !== "todo") return true;
+    return false;
   } catch {
     return false;
   }
@@ -81,6 +115,7 @@ export function createProject(title = "", visitorId?: string | null): ProjectRow
     const workspace_path = path.join(config.workspacesRoot, id);
     fs.mkdirSync(path.join(workspace_path, "assets"), { recursive: true });
     fs.mkdirSync(path.join(workspace_path, "frontend", "src"), { recursive: true });
+    fs.mkdirSync(path.join(workspace_path, "backend", "src"), { recursive: true });
     const row: Project = {
       id,
       title: title || "Untitled",
@@ -143,6 +178,169 @@ function insertMessage(projectId: string, role: string, body: string, activity?:
   return id;
 }
 
+function updateMessage(
+  messageId: string,
+  patch: { body?: string; activity?: unknown }
+) {
+  let projectId = "";
+  let body: string | undefined;
+  let activity_json: string | null | undefined;
+  withDb((db) => {
+    const m = db.chat_messages.find((x) => x.id === messageId);
+    if (!m) return;
+    projectId = m.project_id;
+    if (patch.body != null) m.body = patch.body;
+    if (patch.activity !== undefined) {
+      m.activity_json = patch.activity ? JSON.stringify(patch.activity) : null;
+    }
+    body = m.body;
+    activity_json = m.activity_json;
+  });
+  // Include body so clients can patch immediately (debounced reload can miss the final frame)
+  if (projectId) {
+    publish(projectId, "message", {
+      id: messageId,
+      updated: true,
+      body,
+      activity: patch.activity,
+      activity_json,
+    });
+  }
+}
+
+/** Prefer clarify.json; fall back to longest non-meta streamed assistant step. */
+function resolveAgentReplyText(
+  fileMessage: string | undefined,
+  steps: { text: string }[],
+  fallback: string
+): string {
+  const fromFile = (fileMessage || "").trim();
+  if (fromFile.length >= 8) return fromFile;
+  const fromSteps = [...steps]
+    .map((s) => s.text.trim())
+    .filter(
+      (t) =>
+        t.length >= 24 &&
+        !t.startsWith("思考：") &&
+        !t.startsWith("工具：") &&
+        !t.startsWith("完成工具") &&
+        !/^啟動|^讀取|^整理|^寫入|^agent |^開始呼叫|^吸收|^正在/.test(t)
+    );
+  const best = fromSteps.sort((a, b) => b.length - a.length)[0];
+  if (best) return best;
+  return fallback;
+}
+
+/** Turn agent stream-json / plaintext chunks into human-readable step lines. */
+function humanizeAgentOutput(chunk: string): string[] {
+  const out: string[] = [];
+  for (const line of chunk.split(/\r?\n/)) {
+    const s = line.trim();
+    if (!s) continue;
+    if (s.startsWith("{")) {
+      try {
+        const step = stepFromAgentJson(JSON.parse(s));
+        if (step) out.push(step);
+      } catch {
+        /* partial JSON chunk — ignore */
+      }
+      continue;
+    }
+    if (s.length >= 3 && !/^[\],{:]+$/.test(s)) out.push(s.slice(0, 240));
+  }
+  return out;
+}
+
+const THINK_PREFIX = "思考：";
+
+function stepFromAgentJson(j: Record<string, unknown>): string | null {
+  const type = String(j.type || j.event || "");
+  if (/thinking|reason/i.test(type)) {
+    // Keep stream delta whitespace (do not trim) so tokens can merge into one line
+    const raw = String(j.text ?? j.content ?? j.delta ?? "");
+    if (!raw || !raw.replace(/\s/g, "")) return null;
+    return `${THINK_PREFIX}${raw}`;
+  }
+  if (/tool_call|tool-call|toolCall/i.test(type) || j.tool_call || j.toolCall) {
+    const tc = (j.tool_call || j.toolCall || j) as Record<string, unknown>;
+    const name = String(tc.name || tc.tool || tc.toolName || j.name || "tool");
+    const path = String(tc.path || tc.file || tc.filename || "").trim();
+    return path ? `工具：${name} → ${path.slice(0, 80)}` : `工具：${name}`;
+  }
+  if (/tool_result|tool-result/i.test(type)) {
+    const name = String(j.name || j.tool || "tool");
+    return `完成工具：${name}`;
+  }
+  if (/assistant|message|agent/i.test(type) || j.message) {
+    const msg = j.message as Record<string, unknown> | string | undefined;
+    const text =
+      typeof msg === "string"
+        ? msg
+        : contentToPlain(msg?.content ?? j.content ?? j.text);
+    const t = text.trim();
+    return t ? t.slice(0, 240) : null;
+  }
+  if (typeof j.text === "string" && j.text.trim()) return j.text.trim().slice(0, 240);
+  return null;
+}
+
+/** Join streamed thinking tokens into one phrase. */
+function joinThinkingDelta(prev: string, delta: string): string {
+  if (!prev) return delta;
+  if (!delta) return prev;
+  if (/^\s/.test(delta) || /\s$/.test(prev) || /[-/(\[{]$/.test(prev)) return prev + delta;
+  if (/[A-Za-z0-9]$/.test(prev) && /^[A-Za-z0-9]/.test(delta)) return `${prev} ${delta}`;
+  return prev + delta;
+}
+
+/**
+ * Append a live step. Consecutive `思考：…` deltas coalesce into one line
+ * (e.g. "思考：user" + "asked" → "思考：user asked").
+ */
+function appendLiveStep(steps: { text: string }[], text: string): boolean {
+  if (text.startsWith(THINK_PREFIX)) {
+    const delta = text.slice(THINK_PREFIX.length);
+    if (!delta.replace(/\s/g, "")) return false;
+    const last = steps[steps.length - 1];
+    if (last?.text.startsWith(THINK_PREFIX)) {
+      const prev = last.text.slice(THINK_PREFIX.length);
+      let joined = joinThinkingDelta(prev, delta).replace(/\s+/g, " ");
+      // collapse only internal multi-spaces from bad joins; keep single spaces
+      if (joined.length > 480) joined = `${joined.slice(0, 477)}…`;
+      const next = `${THINK_PREFIX}${joined}`;
+      if (next === last.text) return false;
+      last.text = next;
+      return true;
+    }
+    let body = delta.replace(/^\s+/, "");
+    if (body.length > 480) body = `${body.slice(0, 477)}…`;
+    steps.push({ text: `${THINK_PREFIX}${body}` });
+    if (steps.length > 40) steps.splice(0, steps.length - 40);
+    return true;
+  }
+
+  const t = text.trim();
+  if (t.length < 2) return false;
+  const clipped = t.length > 240 ? `${t.slice(0, 237)}…` : t;
+  if (steps.length && steps[steps.length - 1]!.text === clipped) return false;
+  steps.push({ text: clipped });
+  if (steps.length > 40) steps.splice(0, steps.length - 40);
+  return true;
+}
+
+function contentToPlain(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((part) => {
+      if (typeof part === "string") return part;
+      if (part && typeof part === "object" && "text" in part) return String((part as { text: unknown }).text || "");
+      return "";
+    })
+    .join("")
+    .trim();
+}
+
 function updateProject(id: string, patch: Partial<Project>) {
   withDb((db) => {
     const i = db.projects.findIndex((p) => p.id === id);
@@ -151,16 +349,285 @@ function updateProject(id: string, patch: Partial<Project>) {
   });
 }
 
+export function setProjectTitle(projectId: string, title: string) {
+  const trimmed = title.trim().replace(/\s+/g, " ");
+  if (!trimmed) {
+    throw Object.assign(new Error("Title is required"), { code: "validation_error" });
+  }
+  if (trimmed.length > 80) {
+    throw Object.assign(new Error("Title must be 80 characters or fewer"), { code: "validation_error" });
+  }
+  if (!getProject(projectId)) {
+    throw Object.assign(new Error("not_found"), { code: "not_found" });
+  }
+  updateProject(projectId, { title: trimmed });
+  return getPublicProject(projectId)!;
+}
+
+export function deleteProject(projectId: string) {
+  const project = getProject(projectId);
+  if (!project) {
+    throw Object.assign(new Error("not_found"), { code: "not_found" });
+  }
+
+  // Abort any in-flight implement for this project
+  const runIds = loadDb()
+    .runs.filter((r) => r.project_id === projectId)
+    .map((r) => r.id);
+  for (const runId of runIds) {
+    runAbortControllers.get(runId)?.abort();
+    runAbortControllers.delete(runId);
+  }
+
+  withDb((db) => {
+    const runIdSet = new Set(db.runs.filter((r) => r.project_id === projectId).map((r) => r.id));
+    db.attempts = db.attempts.filter((a) => !runIdSet.has(a.run_id));
+    db.runs = db.runs.filter((r) => r.project_id !== projectId);
+    db.chat_messages = db.chat_messages.filter((m) => m.project_id !== projectId);
+    db.assets = db.assets.filter((a) => a.project_id !== projectId);
+    db.preview_app_data = db.preview_app_data.filter((p) => p.project_id !== projectId);
+    db.projects = db.projects.filter((p) => p.id !== projectId);
+  });
+
+  // Remove workspace dir only if it sits under configured workspaces root
+  try {
+    const root = path.resolve(config.workspacesRoot);
+    const ws = path.resolve(project.workspace_path);
+    if (ws === root || ws.startsWith(root + path.sep)) {
+      fs.rmSync(ws, { recursive: true, force: true });
+    }
+  } catch {
+    /* best-effort filesystem cleanup */
+  }
+
+  return { ok: true as const, id: projectId };
+}
+
+function findPendingAmbiguousMessage(projectId: string) {
+  return [...listMessages(projectId)].reverse().find((m) => {
+    if (m.role !== "user") return false;
+    try {
+      const a = m.activity_json ? JSON.parse(m.activity_json) : null;
+      return a?.type === "intent" && a?.result === "ambiguous";
+    } catch {
+      return false;
+    }
+  });
+}
+
 export function postMessage(projectId: string, text: string, idempotencyKey?: string) {
   const project = getProject(projectId);
   if (!project) throw Object.assign(new Error("not_found"), { code: "not_found" });
   const trimmed = text.trim();
-  if (trimmed.length < 8) throw Object.assign(new Error("Idea too short"), { code: "validation_error" });
+  if (trimmed.length < 2) throw Object.assign(new Error("Message too short"), { code: "validation_error" });
 
-  const trigger: "initial" | "iterate" = project.idea ? "iterate" : "initial";
+  // Clarify-in-chat: customize or confirm — no modal
+  if (project.status === "awaiting_confirm") {
+    const run = [...loadDb().runs]
+      .filter((r) => r.project_id === projectId && r.status === "awaiting_confirm")
+      .sort((a, b) => b.created_at.localeCompare(a.created_at))[0];
+
+    if (isScopeConfirmPhrase(trimmed)) {
+      const questionsReady = listMessages(projectId).some((m) => {
+        if (m.role !== "mike") return false;
+        try {
+          const a = m.activity_json ? JSON.parse(m.activity_json) : null;
+          return a?.type === "clarify" && (a?.stage === "questions" || a?.ack === true || a?.stage === "fallback");
+        } catch {
+          return false;
+        }
+      });
+      if (!questionsReady) {
+        const userMessageId = insertMessage(projectId, "user", trimmed, {
+          type: "clarify",
+          result: "early_confirm",
+        });
+        insertMessage(
+          projectId,
+          "mike",
+          "我還在整理對齊問題，稍等一下再確認開始建置會比較準。",
+          { type: "clarify", stage: "agent_running" },
+          run?.id
+        );
+        return {
+          messageId: userMessageId,
+          intent: "clarify" as const,
+          runId: run?.id || null,
+          awaitingConfirm: true,
+          clarifying: true,
+        };
+      }
+
+      const userMessageId = insertMessage(projectId, "user", trimmed, {
+        type: "scope_confirm",
+        result: "confirm",
+      });
+      const scope = writeScopeFromChat(projectId);
+      insertMessage(projectId, "mike", "好，開始建置。", { type: "scope_confirm", scope }, run?.id);
+      const ip = lastRequestForLimits ? clientIp(lastRequestForLimits) : "local";
+      const slot = tryAcquireRunSlot(ip);
+      if (!slot.ok) {
+        insertMessage(projectId, "system", slot.reason);
+        throw Object.assign(new Error(slot.reason), { code: "concurrency_limited" });
+      }
+      try {
+        const confirmed = confirmRun(projectId, { onImplementDone: slot.release });
+        return {
+          messageId: userMessageId,
+          intent: "idea" as const,
+          runId: confirmed.runId,
+          awaitingConfirm: false,
+          confirmed: true,
+          scope,
+        };
+      } catch (e) {
+        slot.release();
+        const msg = e instanceof Error ? e.message : String(e);
+        insertMessage(projectId, "system", `無法開始建置：${msg}`);
+        throw e;
+      }
+    }
+
+    const userMessageId = insertMessage(projectId, "user", trimmed, {
+      type: "clarify",
+      result: "note",
+    });
+    // Fold customization into working idea notes (keep original idea; append)
+    withDb((db) => {
+      const p = db.projects.find((x) => x.id === projectId);
+      if (p) {
+        const prev = p.idea || "";
+        if (!prev.includes(trimmed)) {
+          p.idea = `${prev}\n[客製] ${trimmed}`.trim();
+          p.updated_at = now();
+        }
+      }
+    });
+    writeScopeFromChat(projectId);
+    const progressMsgId = insertMessage(
+      projectId,
+      "mike",
+      "…",
+      {
+        type: "clarify",
+        stage: "agent_running",
+        live: true,
+        steps: [{ text: "整理你的補充…" }],
+        processed: 1,
+      },
+      run?.id
+    );
+    void runClarifyFollowUp(projectId, run?.id || "", trimmed, progressMsgId);
+    return {
+      messageId: userMessageId,
+      intent: "clarify" as const,
+      runId: run?.id || null,
+      awaitingConfirm: true,
+      clarifying: true,
+    };
+  }
+
+  const pendingAmbiguous = findPendingAmbiguousMessage(projectId);
+  const intent = classifyIdeaIntent({
+    text: trimmed,
+    hasIdea: Boolean(project.idea?.trim()),
+    status: project.status,
+    hasPendingAmbiguous: Boolean(pendingAmbiguous),
+  });
+
+  // For idea path, claim busy/idempotency before persisting user message (C3)
+  if (intent.result === "idea") {
+    const active = loadDb().runs.find(
+      (r) => r.project_id === projectId && ["queued", "running"].includes(r.status)
+    );
+    if (active) {
+      throw Object.assign(new Error("A run is already in progress"), { code: "busy" });
+    }
+  }
+
+  const userMessageId = insertMessage(projectId, "user", trimmed, {
+    type: "intent",
+    result: intent.result,
+    reason: intent.reason,
+  });
+
+  if (intent.result === "non_idea" || intent.result === "ambiguous") {
+    insertMessage(projectId, intent.replyPersona, intent.replyBody, {
+      type: "intent",
+      result: intent.result,
+      reason: intent.reason,
+      guide: true,
+      pendingConfirmMessageId: intent.result === "ambiguous" ? userMessageId : undefined,
+    });
+    return {
+      messageId: userMessageId,
+      intent: intent.result,
+      runId: null,
+      awaitingConfirm: false,
+      needsIntentConfirm: intent.result === "ambiguous",
+    };
+  }
+
+  let ideaText = trimmed;
+  if (intent.reason === "explicit_confirm") {
+    if (!pendingAmbiguous) {
+      insertMessage(projectId, "mike", "目前沒有待確認的構想。請描述想做的應用，或點一個建議範例。", {
+        type: "intent",
+        result: "non_idea",
+        reason: "confirm_without_pending",
+      });
+      return {
+        messageId: userMessageId,
+        intent: "non_idea" as const,
+        runId: null,
+        awaitingConfirm: false,
+      };
+    }
+    ideaText = pendingAmbiguous.body;
+  }
+  return beginIdeaRun(projectId, ideaText, userMessageId, idempotencyKey);
+}
+
+/** Confirm an ambiguous message as the project idea (contracts/http-api). */
+export function confirmIntent(projectId: string, messageId: string, confirm: boolean) {
+  const project = getProject(projectId);
+  if (!project) throw Object.assign(new Error("not_found"), { code: "not_found" });
+  const msg = listMessages(projectId).find((m) => m.id === messageId && m.role === "user");
+  if (!msg) throw Object.assign(new Error("message_not_found"), { code: "not_found" });
+  let wasAmbiguous = false;
+  try {
+    const a = msg.activity_json ? JSON.parse(msg.activity_json) : null;
+    wasAmbiguous = a?.type === "intent" && a?.result === "ambiguous";
+  } catch {
+    wasAmbiguous = false;
+  }
+  if (!wasAmbiguous) {
+    throw Object.assign(new Error("message is not awaiting intent confirm"), { code: "validation_error" });
+  }
+
+  if (!confirm) {
+    insertMessage(projectId, "mike", "好的，先不開始建置。你可以點建議範例，或再用一句話描述想做的應用。", {
+      type: "intent",
+      result: "non_idea",
+      reason: "user_declined_confirm",
+    });
+    return { intent: "non_idea" as const, awaitingConfirm: false };
+  }
+
+  return beginIdeaRun(projectId, msg.body, messageId);
+}
+
+function beginIdeaRun(
+  projectId: string,
+  ideaText: string,
+  userMessageId: string,
+  idempotencyKey?: string
+) {
+  const project = getProject(projectId)!;
+  const trigger: "initial" | "iterate" = project.idea?.trim() ? "iterate" : "initial";
   const key =
     idempotencyKey?.trim() ||
-    `msg:${createHash("sha256").update(`${projectId}|${trigger}|${trimmed}`).digest("hex").slice(0, 24)}`;
+    `msg:${createHash("sha256").update(`${projectId}|${trigger}|${ideaText}`).digest("hex").slice(0, 24)}`;
 
   const claimed = withDb((db) => {
     const existing = db.runs.find((r) => r.project_id === projectId && r.idempotency_key === key);
@@ -172,7 +639,6 @@ export function postMessage(projectId: string, text: string, idempotencyKey?: st
     );
     const revising = active?.status === "awaiting_confirm";
     if (revising && active) {
-      // Revise before confirm: supersede gate and re-decompose
       active.status = "cancelled";
       active.finished_at = now();
       active.error_summary = "superseded_by_revise";
@@ -181,11 +647,8 @@ export function postMessage(projectId: string, text: string, idempotencyKey?: st
     }
     const runId = ulid();
     const p = db.projects.find((x) => x.id === projectId)!;
-    // First idea, supersede-confirm, or post-Revise draft → update idea text
-    if (!p.idea || revising || p.status === "draft") {
-      p.idea = trimmed;
-      p.title = trimmed.slice(0, 32);
-    }
+    p.idea = ideaText;
+    p.title = ideaText.slice(0, 32);
     p.status = "awaiting_confirm";
     p.updated_at = now();
     const effectiveTrigger = revising ? "initial" : trigger;
@@ -198,21 +661,17 @@ export function postMessage(projectId: string, text: string, idempotencyKey?: st
       current_stage: "decompose",
       created_at: now(),
     });
-    db.chat_messages.push({
-      id: ulid(),
-      project_id: projectId,
-      run_id: runId,
-      role: "user",
-      body: trimmed,
-      activity_json: null,
-      created_at: now(),
-    });
+    // Link prior user message to run if present
+    const um = db.chat_messages.find((m) => m.id === userMessageId);
+    if (um) um.run_id = runId;
     return { kind: "new" as const, runId };
   });
 
   if (claimed.kind === "replay") {
-    const scope = buildScopeFromIdea(trimmed);
+    const scope = buildScopeFromIdea(ideaText);
     return {
+      messageId: userMessageId,
+      intent: "idea" as const,
       runId: claimed.runId,
       awaitingConfirm: claimed.status === "awaiting_confirm",
       scope,
@@ -220,23 +679,413 @@ export function postMessage(projectId: string, text: string, idempotencyKey?: st
     };
   }
 
-  publish(projectId, "message", { role: "user", body: trimmed });
-  return finishDecompose(projectId, claimed.runId, trimmed);
+  const result = finishDecompose(projectId, claimed.runId, ideaText);
+  return { messageId: userMessageId, intent: "idea" as const, ...result };
+}
+
+function writeScopeFile(project: Project, scope: ScopeSummary) {
+  const stack = resolveProductStack(ideaBaseFromProject(project), collectClarifications(project.id));
+  fs.writeFileSync(
+    path.join(project.workspace_path, "scope.md"),
+    `# Scope\n\n## Stack\n- Frontend: ${stack.frontend}${stack.userConstrained ? "" : " (default)"}\n- Backend: ${stack.backend}${stack.userConstrained ? "" : " (default React + Node.js when unspecified)"}\n\n## Build\n${scope.build.map((b) => `- ${b}`).join("\n")}\n\n## Skip\n${scope.skip.map((b) => `- ${b}`).join("\n")}\n\n## Idea\n${project.idea || scope.title}\n`
+  );
+}
+
+function ideaBaseFromProject(project: Project): string {
+  const raw = project.idea || project.title || "";
+  return raw.split("\n[客製]")[0].trim() || raw.trim();
+}
+
+function collectClarifications(projectId: string): string[] {
+  const project = getProject(projectId);
+  const fromIdea = (project?.idea || "")
+    .split("\n")
+    .filter((l) => l.startsWith("[客製]"))
+    .map((l) => l.replace(/^\[客製\]\s*/, "").trim())
+    .filter(Boolean);
+  const fromMsgs = listMessages(projectId)
+    .filter((m) => {
+      if (m.role !== "user") return false;
+      try {
+        const a = m.activity_json ? JSON.parse(m.activity_json) : null;
+        return a?.type === "clarify" || a?.type === "scope_confirm";
+      } catch {
+        return false;
+      }
+    })
+    .filter((m) => {
+      try {
+        const a = m.activity_json ? JSON.parse(m.activity_json) : null;
+        return a?.type === "clarify";
+      } catch {
+        return false;
+      }
+    })
+    .map((m) => m.body.trim());
+  return [...fromIdea, ...fromMsgs];
+}
+
+function writeScopeFromChat(projectId: string): ScopeSummary {
+  const project = getProject(projectId)!;
+  const scope = buildScopeFromConversation(ideaBaseFromProject(project), collectClarifications(projectId));
+  writeScopeFile(project, scope);
+  return scope;
 }
 
 function finishDecompose(projectId: string, runId: string, idea: string) {
   const project = getProject(projectId)!;
-  const scope = buildScopeFromIdea(idea);
-  fs.writeFileSync(
-    path.join(project.workspace_path, "scope.md"),
-    `# Scope\n\n## Build\n${scope.build.map((b) => `- ${b}`).join("\n")}\n\n## Skip\n${scope.skip.map((b) => `- ${b}`).join("\n")}\n`
+  const draft = buildScopeFromIdea(idea);
+  writeScopeFile(project, draft);
+
+  // Live bubble — Cursor stream updates this message via SSE
+  const progressMsgId = insertMessage(
+    projectId,
+    "mike",
+    "正在理解你的構想，接著會在對話裡提出對齊問題…",
+    {
+      type: "clarify",
+      stage: "agent_running",
+      live: true,
+      steps: [{ text: "啟動對齊 agent…" }],
+      processed: 1,
+    },
+    runId
+  );
+  publish(projectId, "run_status", { runId, status: "awaiting_confirm", stage: "clarify" });
+  publish(projectId, "stage", { runId, stage: "clarify", persona: "mike" });
+
+  void runClarifyPass(projectId, runId, idea, progressMsgId);
+  return { runId, awaitingConfirm: true, clarifying: true };
+}
+
+function clarifyAgentPrompt(idea: string): string {
+  return `You are Mike (team lead) on Relay. The user idea is:
+"""
+${idea}
+"""
+This may come from free typing OR a starter chip — treat both the same.
+
+${stackPolicyForPrompt(idea)}
+
+Write UTF-8 file clarify.json in this workspace with ONE JSON object:
+{
+  "message": "Traditional Chinese. Natural teammate voice. Restate understanding briefly, ask 2-3 specific clarifying questions. Invite 確認開始建置 when ready. Do NOT use fixed templates like「收到，已記進這次範圍」or quote-block echo of the user. No Build/Skip dump. No modal.",
+  "questions": ["…","…"],
+  "draftBuild": ["… include React UI + Node API persistence unless user said frontend-only …"],
+  "draftSkip": ["… MVP cuts like payments/auth — NOT 'no backend' unless user asked …"]
+}
+Do not implement the app yet. Be specific to THIS idea's nouns (hero, CTA, cart, game rules, etc.). Goal: a real shippable product, not a demo shell.`;
+}
+
+function clarifyFollowUpPrompt(idea: string, userNote: string, priorMike?: string): string {
+  return `You are Mike (team lead) on Relay continuing a clarify chat.
+
+Product idea:
+"""
+${idea}
+"""
+
+${priorMike ? `Your previous message to the user:\n"""\n${priorMike.slice(0, 1200)}\n"""\n` : ""}
+User just replied:
+"""
+${userNote}
+"""
+
+${stackPolicyForPrompt(idea, [userNote])}
+
+Write UTF-8 file clarify-reply.json with ONE JSON object:
+{
+  "message": "Traditional Chinese. Natural reply as Mike. Absorb their note, update your understanding, ask only what still matters OR invite 確認開始建置. Forbidden: fixed templates such as「收到，已記進這次範圍：」+ blockquote +「還要補細節嗎」. Forbidden: dumping Build/Skip lists. Sound like a real teammate, not a form ACK."
+}
+
+Do not implement the app yet.`;
+}
+
+/** Cursor-driven Mike reply after user sends a clarify note (no canned ACK template). */
+async function runClarifyFollowUp(
+  projectId: string,
+  runId: string,
+  userNote: string,
+  progressMsgId: string
+) {
+  const project = getProject(projectId);
+  if (!project || project.status !== "awaiting_confirm") return;
+
+  const idea = ideaBaseFromProject(project);
+  const replyPath = path.join(project.workspace_path, "clarify-reply.json");
+  const steps: { text: string }[] = [{ text: "整理你的補充…" }];
+  let dirty = false;
+  let flushTimer: ReturnType<typeof setTimeout> | null = null;
+  let finished = false;
+
+  const flushProgress = (force = false) => {
+    if (finished) return;
+    if (!force && !dirty) return;
+    dirty = false;
+    updateMessage(progressMsgId, {
+      body: `…（${steps.length}）`,
+      activity: {
+        type: "clarify",
+        stage: "agent_running",
+        live: true,
+        steps: steps.map((s) => ({ text: s.text })),
+        processed: steps.length,
+      },
+    });
+  };
+  const scheduleFlush = () => {
+    if (finished) return;
+    dirty = true;
+    if (flushTimer) return;
+    flushTimer = setTimeout(() => {
+      flushTimer = null;
+      flushProgress();
+    }, 280);
+  };
+  const pushStep = (text: string) => {
+    if (finished) return;
+    if (appendLiveStep(steps, text)) scheduleFlush();
+  };
+
+  const priorMike = [...listMessages(projectId)]
+    .reverse()
+    .find((m) => m.role === "mike" && m.id !== progressMsgId)?.body;
+
+  let message = "";
+  let via: "cursor" | "mock_agent" = "mock_agent";
+
+  try {
+    if (config.mockCursor) {
+      pushStep("吸收補充並改寫回覆…");
+      flushProgress(true);
+      await sleep(280);
+      // Mock only — real path uses Cursor. Keep freeform, not the old ACK template.
+      const note = userNote.trim().replace(/\s+/g, " ");
+      message = `可以，這點我知道了。接下來會照這個方向做。\n\n若你還想改「${note.slice(0, 60)}${note.length > 60 ? "…" : ""}」以外的地方再說一聲；沒有的話回「確認開始建置」即可。`;
+      fs.writeFileSync(replyPath, JSON.stringify({ message }, null, 2), "utf8");
+      via = "mock_agent";
+    } else {
+      const result = await executeCursorCliAttempt(
+        {
+          runId: `${runId || "clarify"}:followup`,
+          projectId,
+          workspacePath: project.workspace_path,
+          prompt: clarifyFollowUpPrompt(idea, userNote, priorMike),
+          attemptNo: 1,
+          heartbeatTimeoutMs: Math.min(config.heartbeatTimeoutMs, 90_000),
+          hardTimeoutMs: Math.min(config.hardTimeoutMs, 120_000),
+        },
+        (e) => {
+          publish(projectId, "activity", e);
+          if (e.type === "log") {
+            const humans = humanizeAgentOutput(e.line || "");
+            if (humans.length) for (const h of humans) pushStep(h);
+            else if (e.line?.trim() && !e.line.trim().startsWith("{")) pushStep(e.line.trim().slice(0, 240));
+          }
+        },
+        new AbortController().signal
+      );
+      if (!result.ok) throw new Error(result.message);
+      via = "cursor";
+      const raw = fs.existsSync(replyPath) ? fs.readFileSync(replyPath, "utf8") : "";
+      const parsed = parseClarifyAgentJson(raw);
+      if (parsed?.message) message = String(parsed.message).replace(/\\n/g, "\n");
+    }
+  } catch (e) {
+    message = `收到。我先依你的補充調整方向（${e instanceof Error ? e.message : "agent 未完成"}）。還有要補的直接說，或回「確認開始建置」。`;
+    via = "mock_agent";
+  }
+
+  if (flushTimer) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+  }
+  finished = true;
+  dirty = false;
+
+  message = resolveAgentReplyText(
+    message,
+    steps,
+    "收到，我已把這點納入。還有要補的直接說；差不多了就回「確認開始建置」。"
   );
 
-  const mike = mikeDecomposeMessage(scope);
-  insertMessage(projectId, "mike", mike.body, { steps: mike.activity, processed: mike.activity.length }, runId);
-  publish(projectId, "run_status", { runId, status: "awaiting_confirm", stage: "confirm" });
-  publish(projectId, "stage", { runId, stage: "confirm", persona: "mike" });
-  return { runId, awaitingConfirm: true, scope };
+  if (getProject(projectId)?.status !== "awaiting_confirm") return;
+
+  updateMessage(progressMsgId, {
+    body: message,
+    activity: {
+      type: "clarify",
+      stage: "questions",
+      ack: true,
+      via,
+      live: false,
+      steps: steps.slice(-8).map((s) => ({ text: s.text })),
+      processed: steps.length,
+    },
+  });
+  publish(projectId, "message", { id: progressMsgId, stage: "clarify_followup_done" });
+}
+
+async function runClarifyPass(projectId: string, runId: string, idea: string, progressMsgId: string) {
+  if (isRunCancelled(runId)) return;
+  const project = getProject(projectId);
+  if (!project || project.status !== "awaiting_confirm") return;
+
+  const clarifyPath = path.join(project.workspace_path, "clarify.json");
+  let message = "";
+  let draftBuild: string[] | undefined;
+  let draftSkip: string[] | undefined;
+  let via: "cursor" | "mock_agent" = "mock_agent";
+
+  const steps: { text: string }[] = [{ text: "啟動對齊 agent…" }];
+  let dirty = false;
+  let flushTimer: ReturnType<typeof setTimeout> | null = null;
+  let finished = false;
+
+  const flushProgress = (force = false) => {
+    if (finished) return;
+    if (!force && !dirty) return;
+    dirty = false;
+    updateMessage(progressMsgId, {
+      body: `正在理解構想…（${steps.length} steps）`,
+      activity: {
+        type: "clarify",
+        stage: "agent_running",
+        live: true,
+        steps: steps.map((s) => ({ text: s.text })),
+        processed: steps.length,
+      },
+    });
+  };
+
+  const scheduleFlush = () => {
+    if (finished) return;
+    dirty = true;
+    if (flushTimer) return;
+    flushTimer = setTimeout(() => {
+      flushTimer = null;
+      flushProgress();
+    }, 280);
+  };
+
+  const pushStep = (text: string) => {
+    if (finished) return;
+    if (appendLiveStep(steps, text)) scheduleFlush();
+  };
+
+  const onCursorEvent = (e: RunnerEvent) => {
+    publish(projectId, "activity", e);
+    if (e.type === "log") {
+      const humans = humanizeAgentOutput(e.line || "");
+      if (humans.length) {
+        for (const h of humans) pushStep(h);
+      } else if (e.line?.trim() && !e.line.trim().startsWith("{")) {
+        pushStep(e.line.trim().slice(0, 240));
+      }
+    } else if (e.type === "heartbeat") {
+      // Soft pulse without spamming identical lines
+      if (steps.length <= 1) pushStep("agent 運作中…");
+    } else if (e.type === "attempt_started") {
+      pushStep("開始呼叫 agent");
+    }
+  };
+
+  try {
+    if (config.mockCursor) {
+      pushStep("讀取構想與關鍵名詞…");
+      flushProgress(true);
+      await sleep(350);
+      pushStep("整理對齊問題草稿…");
+      flushProgress(true);
+      await sleep(350);
+      const payload = buildMockAgentClarify(idea);
+      fs.writeFileSync(clarifyPath, JSON.stringify(payload, null, 2), "utf8");
+      pushStep("寫入 clarify.json");
+      flushProgress(true);
+      await sleep(200);
+      via = "mock_agent";
+    } else {
+      const result = await executeCursorCliAttempt(
+        {
+          runId: `${runId}:clarify`,
+          projectId,
+          workspacePath: project.workspace_path,
+          prompt: clarifyAgentPrompt(idea),
+          attemptNo: 1,
+          heartbeatTimeoutMs: Math.min(config.heartbeatTimeoutMs, 90_000),
+          hardTimeoutMs: Math.min(config.hardTimeoutMs, 180_000),
+        },
+        onCursorEvent,
+        new AbortController().signal
+      );
+      if (!result.ok) throw new Error(result.message);
+      via = "cursor";
+    }
+
+    const raw = fs.existsSync(clarifyPath) ? fs.readFileSync(clarifyPath, "utf8") : "";
+    const parsed = parseClarifyAgentJson(raw) || (config.mockCursor ? buildMockAgentClarify(idea) : null);
+    if (parsed?.message) message = String(parsed.message).replace(/\\n/g, "\n");
+    if (parsed?.draftBuild?.length) draftBuild = parsed.draftBuild;
+    if (parsed?.draftSkip?.length) draftSkip = parsed.draftSkip;
+  } catch (e) {
+    const fallback = buildMockAgentClarify(idea);
+    fs.writeFileSync(clarifyPath, JSON.stringify(fallback, null, 2), "utf8");
+    message = fallback.message;
+    draftBuild = fallback.draftBuild;
+    draftSkip = fallback.draftSkip;
+    via = "mock_agent";
+    insertMessage(
+      projectId,
+      "system",
+      `對齊步驟未完成（${e instanceof Error ? e.message : String(e)}），已用後備方式產出問題。`,
+      { type: "clarify", stage: "fallback" },
+      runId
+    );
+  }
+
+  if (flushTimer) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+  }
+  finished = true;
+  dirty = false;
+
+  if (!message.trim()) {
+    const fallback = buildMockAgentClarify(idea);
+    draftBuild = draftBuild || fallback.draftBuild;
+    draftSkip = draftSkip || fallback.draftSkip;
+    message = resolveAgentReplyText(fallback.message, steps, fallback.message);
+  } else {
+    message = resolveAgentReplyText(message, steps, message);
+  }
+
+  if (isRunCancelled(runId)) return;
+  const still = getProject(projectId);
+  if (!still || still.status !== "awaiting_confirm") return;
+
+  if (draftBuild || draftSkip) {
+    const scope: ScopeSummary = {
+      title: idea.slice(0, 40),
+      build: draftBuild || buildScopeFromIdea(idea).build,
+      skip: draftSkip || buildScopeFromIdea(idea).skip,
+    };
+    writeScopeFile(still, scope);
+  }
+
+  // Same bubble → final questions (SSE message update)
+  updateMessage(progressMsgId, {
+    body: message,
+    activity: {
+      type: "clarify",
+      stage: "questions",
+      via,
+      live: false,
+      steps: steps.slice(-12).map((s) => ({ text: s.text })),
+      processed: steps.length,
+    },
+  });
+  publish(projectId, "run_status", { runId, status: "awaiting_confirm", stage: "clarify" });
+  publish(projectId, "message", { id: progressMsgId, runId, stage: "clarify_done", body: message });
 }
 
 function startDecomposeRun(
@@ -304,26 +1153,43 @@ export function reviseAwaitingConfirm(projectId: string) {
   return result;
 }
 
-export function confirmRun(projectId: string) {
-  const runId = withDb((db) => {
-    const run = [...db.runs]
-      .filter((r) => r.project_id === projectId && r.status === "awaiting_confirm")
-      .sort((a, b) => b.created_at.localeCompare(a.created_at))[0];
-    if (!run) return null;
-    run.status = "running";
-    run.current_stage = "implement";
-    const p = db.projects.find((x) => x.id === projectId);
-    if (p) {
-      p.status = "running";
-      p.updated_at = now();
-    }
-    return run.id;
-  });
-  if (!runId) throw new Error("no_awaiting_confirm");
+/** In-process single-flight for confirm → implement */
+const confirmLocks = new Set<string>();
 
-  publish(projectId, "run_status", { runId, status: "running", stage: "implement" });
-  void implementWithCursor(projectId, runId);
-  return { runId };
+export function confirmRun(projectId: string, opts?: { onImplementDone?: () => void }) {
+  if (confirmLocks.has(projectId)) {
+    throw Object.assign(new Error("Confirm already in progress"), { code: "busy" });
+  }
+  confirmLocks.add(projectId);
+  try {
+    const runId = withDb((db) => {
+      const run = [...db.runs]
+        .filter((r) => r.project_id === projectId && r.status === "awaiting_confirm")
+        .sort((a, b) => b.created_at.localeCompare(a.created_at))[0];
+      if (!run) return null;
+      // CAS: only transition awaiting_confirm → running once
+      if (run.status !== "awaiting_confirm") return null;
+      run.status = "running";
+      run.current_stage = "implement";
+      const p = db.projects.find((x) => x.id === projectId);
+      if (p) {
+        p.status = "running";
+        p.updated_at = now();
+      }
+      return run.id;
+    });
+    if (!runId) throw new Error("no_awaiting_confirm");
+
+    publish(projectId, "run_status", { runId, status: "running", stage: "implement" });
+    void implementWithCursor(projectId, runId).finally(() => {
+      confirmLocks.delete(projectId);
+      opts?.onImplementDone?.();
+    });
+    return { runId };
+  } catch (e) {
+    confirmLocks.delete(projectId);
+    throw e;
+  }
 }
 
 function isRunCancelled(runId: string): boolean {
@@ -336,17 +1202,59 @@ async function implementWithCursor(projectId: string, runId: string) {
   const ac = new AbortController();
   runAbortControllers.set(runId, ac);
 
-  insertMessage(projectId, "alex", "開始實現。我會透過 Cursor 寫入程式，並用 Hugging Face 工具產生 icon。", {
-    steps: [{ text: "準備 workspace 與 AGENTS.md 規則。" }],
-    processed: 1,
-  }, runId);
+  const readiness = getAssetPipelineReadiness();
+  insertMessage(
+    projectId,
+    "alex",
+    readiness.ready
+      ? "開始實現。我會寫入程式，並用 Higgsfield 產生情境圖／icon。"
+      : "開始實現。我會寫入程式；Higgsfield 產圖尚未就緒，圖檔可能為標示後備／mock。",
+    {
+      assetPipeline: readiness,
+    },
+    runId
+  );
+
+  const steps: { text: string }[] = [];
+  let progressMsgId: string | null = null;
+  let flushTimer: ReturnType<typeof setTimeout> | null = null;
+  let dirty = false;
+
+  const flushProgress = (force = false) => {
+    if (!progressMsgId || steps.length === 0) return;
+    if (!force && !dirty) return;
+    dirty = false;
+    updateMessage(progressMsgId, {
+      body: `正在實現中…（${steps.length} steps）`,
+      activity: {
+        type: "implement",
+        stage: "running",
+        steps: steps.map((s) => ({ text: s.text })),
+        processed: steps.length,
+        live: true,
+      },
+    });
+  };
+
+  const scheduleFlush = () => {
+    dirty = true;
+    if (flushTimer) return;
+    flushTimer = setTimeout(() => {
+      flushTimer = null;
+      flushProgress();
+    }, 350);
+  };
+
+  const pushStep = (text: string) => {
+    if (appendLiveStep(steps, text)) scheduleFlush();
+  };
 
   const mockAttempt = async (
     input: { attemptNo: number },
     onEvent: (e: RunnerEvent) => void,
     signal: AbortSignal
   ) => {
-    onEvent({ type: "log", line: "mock cursor starting…" });
+    onEvent({ type: "log", line: "開始準備 workspace" });
     onEvent({ type: "heartbeat", at: new Date().toISOString(), source: "stdout" });
 
     if (signal.aborted || isRunCancelled(runId)) {
@@ -361,7 +1269,7 @@ async function implementWithCursor(projectId: string, runId: string) {
       return {
         ok: false as const,
         errorClass: "network" as const,
-        message: "Simulated network failure talking to Cursor API",
+        message: "Simulated network failure during implement",
         retryable: true,
       };
     }
@@ -378,7 +1286,7 @@ async function implementWithCursor(projectId: string, runId: string) {
       const full = assertInsideWorkspace(project.workspace_path, path.join(project.workspace_path, rel));
       fs.mkdirSync(path.dirname(full), { recursive: true });
       fs.writeFileSync(full, content);
-      onEvent({ type: "log", line: `wrote ${rel}` });
+      onEvent({ type: "log", line: `寫入 ${rel}` });
       onEvent({ type: "heartbeat", at: new Date().toISOString(), source: "fs" });
       await sleep(150, signal);
     }
@@ -387,35 +1295,61 @@ async function implementWithCursor(projectId: string, runId: string) {
       return { ok: false as const, errorClass: "unknown" as const, message: "cancelled", retryable: false };
     }
 
-    const assetPath = assertInsideWorkspace(
+    const heroPath = assertInsideWorkspace(
       project.workspace_path,
-      path.join(project.workspace_path, "assets", "icon.png")
+      path.join(project.workspace_path, "assets", "hero.png")
     );
+    // Formal path is Higgsfield; mock/HF fallback must be labeled (Asset.mock).
+    const useMockAsset = config.mockHf || !readiness.ready || config.assetProvider === "higgsfield";
+    onEvent({ type: "log", line: "產生情境圖 hero.png" });
     const gen = await generateImage({
-      prompt: `App icon for: ${project.idea.slice(0, 80)}, flat minimal gray`,
-      outPath: assetPath,
+      prompt: `Product visual for: ${project.idea.slice(0, 100)}, clean modern photo, soft light`,
+      outPath: heroPath,
       model: config.hfImageModel,
       token: config.hfToken,
-      mock: config.mockHf,
+      mock: useMockAsset,
     });
     if (gen.ok) {
-      registerAsset(projectId, "icon.png", "image", gen.mock ? "system" : "huggingface", assetPath, "app icon");
-      onEvent({ type: "log", line: `asset icon.png (${gen.mock ? "mock" : "hf"})` });
+      const source = gen.mock ? "system" : "huggingface";
+      registerAsset(projectId, "hero.png", "image", source, heroPath, "hero visual", gen.mock);
+      onEvent({
+        type: "log",
+        line: gen.mock ? "產圖完成（標示後備／mock）" : `產圖完成（${source}）`,
+      });
+      if (gen.mock) {
+        insertMessage(projectId, "system", "產圖使用標示後備／mock（Higgsfield 未就緒或開發模式），非正式 Higgsfield 成功。", {
+          type: "asset_generation",
+          provider: config.assetProvider,
+          status: "succeeded",
+          mock: true,
+        }, runId);
+      }
     } else {
-      onEvent({ type: "log", line: `asset failed: ${gen.message}` });
+      onEvent({ type: "log", line: `產圖失敗：${gen.message}` });
+      insertMessage(projectId, "system", `產圖失敗：${gen.message}（可略過非關鍵圖後續重試）`, {
+        type: "asset_generation",
+        provider: config.assetProvider,
+        status: "failed",
+        errorSummary: gen.message,
+      }, runId);
     }
 
-    if (!hasSuccessfulPreview(projectId)) {
-      setPreviewData(projectId, {
-        todos: [
-          { id: "1", title: "寫筆試說明", done: true },
-          { id: "2", title: "部署到 Mac Mini", done: false },
-          { id: "3", title: "準備評審連結", done: false },
-        ],
-        title: project.title || "團隊待辦",
-      });
+    onEvent({ type: "log", line: "npm install + build frontend…" });
+    setPreviewData(projectId, buildPreviewSeed(project));
+    const built = await buildFrontendApp(project.workspace_path, {
+      onLog: (line) => onEvent({ type: "log", line }),
+    });
+    if (!built.ok) {
+      onEvent({ type: "log", line: `Vite build failed: ${built.message}` });
+      writePreviewHtml(getProject(projectId)!);
+      return {
+        ok: false as const,
+        errorClass: "unknown" as const,
+        message: built.message,
+        retryable: true,
+      };
     }
-    writePreviewHtml(getProject(projectId)!);
+    onEvent({ type: "log", line: "frontend/dist ready" });
     await sleep(150, signal);
     if (signal.aborted || isRunCancelled(runId)) {
       return { ok: false as const, errorClass: "unknown" as const, message: "cancelled", retryable: false };
@@ -436,21 +1370,32 @@ async function implementWithCursor(projectId: string, runId: string) {
         });
       });
       publish(projectId, "attempt", e);
-      insertMessage(
+      steps.length = 0;
+      pushStep(e.attemptNo > 1 ? `自動重試 #${e.attemptNo}` : "啟動實作");
+      progressMsgId = insertMessage(
         projectId,
         "alex",
-        e.attemptNo > 1 ? `偵測到問題，自動重試 #${e.attemptNo}…` : "呼叫 Cursor 實現中…",
+        e.attemptNo > 1 ? `偵測到問題，自動重試 #${e.attemptNo}…` : "正在實現中…",
         {
-          steps: [
-            {
-              text: e.attemptNo > 1 ? `自動重試 Attempt ${e.attemptNo}` : "Run command via Cursor runner",
-              action: { label: "Run command in Terminal", more: 2 },
-            },
-          ],
-          processed: 1,
+          type: "implement",
+          stage: "running",
+          attemptNo: e.attemptNo,
+          steps: steps.map((s) => ({ text: s.text })),
+          processed: steps.length,
+          live: true,
         },
         runId
       );
+      dirty = false;
+    } else if (e.type === "log") {
+      const humans = humanizeAgentOutput(e.line || "");
+      if (humans.length) {
+        for (const h of humans) pushStep(h);
+      } else if (e.line?.trim()) {
+        // Fallback: keep a short raw line if it isn't JSON noise
+        const raw = e.line.trim();
+        if (!raw.startsWith("{") && raw.length >= 3) pushStep(raw.slice(0, 240));
+      }
     } else if (e.type === "attempt_failed") {
       withDb((db) => {
         const a = db.attempts.find((x) => x.run_id === runId && x.attempt_no === e.attemptNo);
@@ -488,7 +1433,19 @@ async function implementWithCursor(projectId: string, runId: string) {
         runId,
         projectId,
         workspacePath: project.workspace_path,
-        prompt: `Implement the app for: ${project.idea}`,
+        prompt: [
+          `Implement the COMPLETE PRODUCT for this idea (not a todo list unless the idea is literally a todo app): ${project.idea}`,
+          stackPolicyForPrompt(ideaBaseFromProject(project), collectClarifications(projectId)),
+          `Required deliverables:`,
+          `1) frontend/ — Vite + React + TypeScript product UI matching the idea end-to-end (forms, lists, game loop, checkout, etc.).`,
+          `2) backend/ — Node.js + Express API with real persistence (file/SQLite ok for MVP). UI must call this API for create/read of core data — not localStorage-only.`,
+          `3) cd frontend && npm install && npm run build must succeed (Relay Preview serves frontend/dist).`,
+          `4) cd backend && npm install && npm start must succeed; document PORT (default 8787).`,
+          `5) Keep scope.md in sync. Do NOT ship static HTML shells or preview.html as the product.`,
+          `6) Domain logic must match THIS idea — replace scaffold stubs with real flows.`,
+          `If the app benefits from visuals, generate at least one contextual image with Higgsfield (MCP, skill, or CLI) and save it under assets/.`,
+          `Do not pretend success with unlabeled placeholders. If Higgsfield is unavailable, use an obvious labeled placeholder and note the failure.`,
+        ].join("\n"),
         heartbeatTimeoutMs: config.heartbeatTimeoutMs,
         hardTimeoutMs: config.hardTimeoutMs,
       },
@@ -516,12 +1473,82 @@ async function implementWithCursor(projectId: string, runId: string) {
         r.finished_at = now();
       });
       if (isRunCancelled(runId)) return;
+      // After real Cursor success, ensure preview shell + register any assets/ files (A7)
+      const proj = getProject(projectId)!;
+      const assetsDir = path.join(proj.workspace_path, "assets");
+      if (fs.existsSync(assetsDir)) {
+        for (const name of fs.readdirSync(assetsDir)) {
+          if (!/\.(png|jpe?g|gif|webp)$/i.test(name)) continue;
+          const full = path.join(assetsDir, name);
+          const st = fs.statSync(full);
+          const likelyMock = st.size < 200;
+          registerAsset(
+            projectId,
+            name,
+            "image",
+            likelyMock ? "system" : "cursor",
+            full,
+            "workspace asset",
+            likelyMock
+          );
+        }
+      }
+      // Build Vite React app; Preview serves frontend/dist
+      pushStep("建置 Vite React（npm install + build）");
+      flushProgress(true);
+      const built = await buildFrontendApp(proj.workspace_path, {
+        onLog: (line) => pushStep(line.slice(0, 240)),
+      });
+      if (!built.ok) {
+        setPreviewData(projectId, buildPreviewSeed(proj));
+        writePreviewHtml(getProject(projectId)!);
+        insertMessage(
+          projectId,
+          "system",
+          `Vite build 失敗（${built.message}），已退回 HTML 預覽殼。請檢查 frontend/ 後重試。`,
+          { type: "build", status: "failed", logTail: built.log.slice(-2000) },
+          runId
+        );
+      } else {
+        setPreviewData(projectId, buildPreviewSeed(proj));
+        pushStep("frontend/dist 就緒");
+      }
       updateProject(projectId, { status: "ready" });
-      insertMessage(projectId, "alex", "實現完成。右側 Preview 可操作；Code／Assets 可檢視。", {
-        steps: [{ text: "檢查預覽互動與持久化。", action: { label: "Read file store.ts", more: 1 } }],
-        processed: 3,
-        version: "Version 1 · MVP",
-      }, runId);
+      if (flushTimer) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      pushStep("實作完成，已更新 Preview");
+      flushProgress(true);
+      {
+        const finalSteps = (steps.length ? steps : [{ text: "已完成實作並更新 Preview。" }]).map((s) => ({
+          text: s.text,
+        }));
+        const doneBody = built.ok
+          ? "實現完成。右側 Preview 為 Vite+React 建置產物；Code／Assets 可檢視。"
+          : "實現完成（建置有問題，Preview 為後備殼）。請檢查 frontend/。";
+        if (progressMsgId) {
+          updateMessage(progressMsgId, {
+            body: doneBody,
+            activity: {
+              type: "implement",
+              stage: "done",
+              steps: finalSteps,
+              processed: finalSteps.length,
+              version: "Version 1 · MVP",
+              live: false,
+            },
+          });
+        } else {
+          insertMessage(projectId, "alex", doneBody, {
+            type: "implement",
+            stage: "done",
+            steps: finalSteps,
+            processed: finalSteps.length,
+            version: "Version 1 · MVP",
+          }, runId);
+        }
+      }
       publish(projectId, "run_status", { runId, status: "succeeded", stage: "done" });
       publish(projectId, "preview", { rev: Date.now() });
     } else {
@@ -560,11 +1587,12 @@ function registerAsset(
   mediaType: string,
   source: string,
   filePath: string,
-  prompt?: string
+  prompt?: string,
+  mock?: boolean
 ) {
   withDb((db) => {
     const i = db.assets.findIndex((a) => a.project_id === projectId && a.filename === filename);
-    const row = {
+    const row: Asset = {
       id: ulid(),
       project_id: projectId,
       filename,
@@ -572,6 +1600,7 @@ function registerAsset(
       source,
       prompt: prompt ?? null,
       path: filePath,
+      mock: Boolean(mock),
       created_at: now(),
     };
     if (i >= 0) db.assets[i] = row;
@@ -579,60 +1608,387 @@ function registerAsset(
   });
 }
 
+type PreviewKind = "ecommerce" | "landing" | "portfolio" | "booking" | "todo" | "game" | "app";
+
+function detectPreviewKind(idea: string): PreviewKind {
+  const t = (idea || "").toLowerCase();
+  if (/電商|商品|購物|store|shop|ecommerce|cart/.test(t)) return "ecommerce";
+  if (/landing|落地|宣傳|cta|行銷頁/.test(t)) return "landing";
+  if (/作品集|portfolio|履歷/.test(t)) return "portfolio";
+  if (/預約|訂位|booking|contact form/.test(t) && !/遊戲|game/.test(t)) return "booking";
+  if (/表單/.test(t) && !/遊戲|game|投籃|打球/.test(t)) return "booking";
+  if (/待辦|todo|任務列表|checklist/.test(t)) return "todo";
+  if (/遊戲|小遊戲|game|play|投籃|籃球|射擊|跑酷|puzzle|打磚|消消|飛機/.test(t)) return "game";
+  return "app";
+}
+
+function productTitle(project: Project): string {
+  const base = ideaBaseFromProject(project) || project.title || "App";
+  return base.replace(/\n/g, " ").replace(/^幫我做(一個|個)?/, "").trim().slice(0, 40) || project.title || "App";
+}
+
+function buildPreviewSeed(project: Project) {
+  const kind = detectPreviewKind(project.idea || project.title);
+  const title = productTitle(project);
+  // share token in query so opaque iframe <img> can load without cookies
+  const hero = `/api/projects/${project.id}/assets/file?name=hero.png&share=${encodeURIComponent(project.share_token)}`;
+  if (kind === "ecommerce") {
+    return {
+      kind,
+      title,
+      hero,
+      products: [
+        { id: "1", name: "亞麻襯衫", price: 1280, inCart: false },
+        { id: "2", name: "帆布托特包", price: 890, inCart: false },
+      ],
+      cart: [] as string[],
+    };
+  }
+  if (kind === "landing") {
+    return { kind, title, hero, email: "", joined: false };
+  }
+  if (kind === "portfolio") {
+    return {
+      kind,
+      title,
+      hero,
+      works: [
+        { id: "1", name: "品牌重塑", note: "2025" },
+        { id: "2", name: "活動主視覺", note: "2024" },
+      ],
+    };
+  }
+  if (kind === "booking") {
+    return { kind, title, hero, name: "", slot: "", bookings: [] as { name: string; slot: string }[] };
+  }
+  if (kind === "todo") {
+    return {
+      kind: "todo" as const,
+      title,
+      hero,
+      todos: [
+        { id: "1", title: "第一件事", done: true },
+        { id: "2", title: "下一件事", done: false },
+      ],
+    };
+  }
+  if (kind === "game") {
+    return {
+      kind: "game" as const,
+      title,
+      hero,
+      score: 0,
+      best: 0,
+      shots: 0,
+      theme: /投籃|籃球|basket/i.test(project.idea || "") ? "basketball" : "arcade",
+    };
+  }
+  return {
+    kind: "app" as const,
+    title,
+    hero,
+    blurb: ideaBaseFromProject(project).slice(0, 160),
+    taps: 0,
+    notes: [] as string[],
+  };
+}
+
 function writePreviewHtml(project: Project) {
-  const html = `<!DOCTYPE html>
+  const kind = detectPreviewKind(project.idea || "");
+  const html =
+    kind === "ecommerce"
+      ? ecommercePreviewHtml(project)
+      : kind === "landing"
+        ? landingPreviewHtml(project)
+        : kind === "portfolio"
+          ? portfolioPreviewHtml(project)
+          : kind === "booking"
+            ? bookingPreviewHtml(project)
+            : kind === "todo"
+              ? todoPreviewHtml(project)
+              : kind === "game"
+                ? gamePreviewHtml(project)
+                : appPreviewHtml(project);
+  fs.writeFileSync(path.join(project.workspace_path, "preview.html"), html);
+}
+
+/** Heal mismatched HTML shells only when no Vite dist / React app exists. */
+export function ensurePreviewMatchesIdea(projectId: string) {
+  const project = getProject(projectId);
+  if (!project) return;
+  if (hasFrontendDist(project.workspace_path)) return;
+  if (fs.existsSync(path.join(project.workspace_path, "frontend", "src", "App.tsx"))) return;
+  const expected = detectPreviewKind(project.idea || project.title || "");
+  let currentKind = "";
+  try {
+    const row = loadDb().preview_app_data.find((p) => p.project_id === projectId);
+    if (row) currentKind = String(JSON.parse(row.payload_json)?.kind || "");
+  } catch {
+    currentKind = "";
+  }
+  const previewPath = path.join(project.workspace_path, "preview.html");
+  const missing = !fs.existsSync(previewPath);
+  if (missing || currentKind !== expected) {
+    setPreviewData(projectId, buildPreviewSeed(project));
+    writePreviewHtml(getProject(projectId)!);
+  }
+}
+
+function sharedPreviewCss() {
+  return `body{font-family:ui-sans-serif,system-ui,sans-serif;margin:0;background:#fff;color:#111}
+img.hero{width:100%;max-height:220px;object-fit:cover;background:#f5f5f5;display:block}
+header,section,footer{padding:14px 16px}
+h1{font-size:20px;margin:0 0 6px}
+p.muted{color:#737373;font-size:13px;margin:0}
+button{border:0;background:#111;color:#fff;border-radius:10px;padding:10px 12px;font-weight:600;cursor:pointer}
+input,select{border:1px solid #e5e5e5;border-radius:10px;padding:10px;width:100%;box-sizing:border-box}
+.card{border:1px solid #eee;border-radius:14px;padding:12px;margin-top:10px}
+.row{display:flex;gap:10px;align-items:center;justify-content:space-between}`;
+}
+
+/** Opaque-iframe safe API via parent postMessage bridge (decision 2B). */
+function previewBoot(projectId: string, renderJs: string) {
+  return `<script>
+function relayApi(path, options){
+  options=options||{};
+  return new Promise(function(resolve,reject){
+    var id='r'+Math.random().toString(36).slice(2);
+    function onMsg(ev){
+      var d=ev.data; if(!d||d.type!=='relay-preview-result'||d.id!==id) return;
+      window.removeEventListener('message', onMsg);
+      if(d.ok) resolve(d.body); else reject(new Error(d.error||'fail'));
+    }
+    window.addEventListener('message', onMsg);
+    parent.postMessage({type:'relay-preview-request',id:id,projectId:'${projectId}',path:path,method:options.method||'GET',body:options.body||null},'*');
+  });
+}
+async function load(){var data=await relayApi('/api/projects/${projectId}/preview-data');window.__data=data;render(data)}
+async function save(data){await relayApi('/api/projects/${projectId}/preview-data',{method:'PUT',body:data});render(data)}
+function render(data){${renderJs}}
+load();
+</script>`;
+}
+
+function ecommercePreviewHtml(project: Project) {
+  return `<!DOCTYPE html><html lang="zh-Hant"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>${escapeHtml(project.title)}</title><style>${sharedPreviewCss()}
+.price{font-weight:700}</style></head><body>
+<img class="hero" id="hero" alt="product"/>
+<header><h1 id="title"></h1><p class="muted">簡易電商 Demo · persisted</p></header>
+<section id="list"></section>
+<footer><p class="muted">Cart: <span id="cartCount">0</span></p></footer>
+${previewBoot(
+  project.id,
+  `document.getElementById('title').textContent=data.title||'商店';
+document.getElementById('hero').src=data.hero||'';
+document.getElementById('cartCount').textContent=(data.cart||[]).length;
+const list=document.getElementById('list');list.innerHTML='';
+(data.products||[]).forEach(p=>{const el=document.createElement('div');el.className='card row';
+el.innerHTML='<div><strong></strong><div class="price"></div></div><button type="button"></button>';
+el.querySelector('strong').textContent=p.name;el.querySelector('.price').textContent='$'+p.price;
+const btn=el.querySelector('button');btn.textContent=(data.cart||[]).includes(p.id)?'已加入':'加入購物車';
+btn.onclick=async()=>{data.cart=data.cart||[];if(!data.cart.includes(p.id))data.cart.push(p.id);await save(data)};
+list.appendChild(el);});`
+)}</body></html>`;
+}
+
+function landingPreviewHtml(project: Project) {
+  return `<!DOCTYPE html><html lang="zh-Hant"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>${escapeHtml(project.title)}</title><style>${sharedPreviewCss()}</style></head><body>
+<img class="hero" id="hero" alt="hero"/>
+<header><h1 id="title"></h1><p class="muted">更快把想法做成可點的產品頁</p></header>
+<section class="card"><label class="muted">Email</label><input id="email" type="email" placeholder="you@example.com"/><p style="margin-top:10px"><button id="cta" type="button">Get early access</button></p><p class="muted" id="msg"></p></section>
+${previewBoot(
+  project.id,
+  `document.getElementById('title').textContent=data.title||'Landing';
+document.getElementById('hero').src=data.hero||'';
+document.getElementById('email').value=data.email||'';
+document.getElementById('msg').textContent=data.joined?'已登記，謝謝！':'';
+document.getElementById('cta').onclick=async()=>{data.email=document.getElementById('email').value.trim();data.joined=true;await save(data)};`
+)}</body></html>`;
+}
+
+function portfolioPreviewHtml(project: Project) {
+  return `<!DOCTYPE html><html lang="zh-Hant"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>${escapeHtml(project.title)}</title><style>${sharedPreviewCss()}
+.card.selected{border-color:#111;background:#fafafa}
+.detail{margin-top:12px;padding:12px;border:1px dashed #e5e5e5;border-radius:12px;min-height:48px}</style></head><body>
+<img class="hero" id="hero" alt="cover"/>
+<header><h1 id="title"></h1><p class="muted">精選作品 · 點一下切換詳情</p></header>
+<section id="list"></section>
+<section class="detail" id="detail">選擇一件作品</section>
+${previewBoot(
+  project.id,
+  `document.getElementById('title').textContent=data.title||'Portfolio';
+document.getElementById('hero').src=data.hero||'';
+if(!data.selectedWorkId && data.works&&data.works[0]) data.selectedWorkId=data.works[0].id;
+const list=document.getElementById('list');list.innerHTML='';
+(data.works||[]).forEach(w=>{const el=document.createElement('button');el.type='button';el.className='card row'+(data.selectedWorkId===w.id?' selected':'');
+el.innerHTML='<strong></strong><span class="muted"></span>';el.querySelector('strong').textContent=w.name;el.querySelector('span').textContent=w.note;
+el.onclick=async()=>{data.selectedWorkId=w.id;await save(data)};list.appendChild(el);});
+const sel=(data.works||[]).find(w=>w.id===data.selectedWorkId);document.getElementById('detail').textContent=sel?('正在查看：'+sel.name+'（'+sel.note+'）'):'選擇一件作品';`
+)}</body></html>`;
+}
+
+function bookingPreviewHtml(project: Project) {
+  return `<!DOCTYPE html><html lang="zh-Hant"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>${escapeHtml(project.title)}</title><style>${sharedPreviewCss()}</style></head><body>
+<img class="hero" id="hero" alt="venue"/>
+<header><h1 id="title"></h1><p class="muted">預約／表單 · persisted</p></header>
+<section class="card"><input id="name" placeholder="姓名"/><p style="height:8px"></p><select id="slot"><option>週五 19:00</option><option>週六 12:00</option><option>週日 15:00</option></select><p style="margin-top:10px"><button id="book" type="button">送出預約</button></p></section>
+<section id="list"></section>
+${previewBoot(
+  project.id,
+  `document.getElementById('title').textContent=data.title||'預約';
+document.getElementById('hero').src=data.hero||'';
+const list=document.getElementById('list');list.innerHTML='';
+(data.bookings||[]).forEach(b=>{const el=document.createElement('div');el.className='card';el.textContent=b.name+' · '+b.slot;list.appendChild(el);});
+document.getElementById('book').onclick=async()=>{const name=document.getElementById('name').value.trim();const slot=document.getElementById('slot').value;if(!name)return;data.bookings=data.bookings||[];data.bookings.push({name,slot});await save(data)};`
+)}</body></html>`;
+}
+
+function todoPreviewHtml(project: Project) {
+  return `<!DOCTYPE html>
 <html lang="zh-Hant"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/>
 <title>${escapeHtml(project.title)}</title>
 <style>
-body{font-family:Inter,system-ui,sans-serif;margin:0;background:#fff;color:#111}
-header{padding:14px 16px;border-bottom:1px solid #eee;display:flex;justify-content:space-between;align-items:center}
-h1{font-size:17px;margin:0}
-main{padding:8px}
+${sharedPreviewCss()}
 .todo{display:flex;gap:10px;align-items:center;padding:12px 10px;border-radius:12px}
 .todo:hover{background:#fafafa}
 .todo.done span{color:#737373;text-decoration:line-through}
-footer{display:flex;gap:8px;padding:10px;border-top:1px solid #eee;background:#fafafa}
-input[type=text]{flex:1;border:1px solid #e5e5e5;border-radius:10px;padding:10px}
-button{border:0;background:#111;color:#fff;border-radius:10px;padding:10px 12px;font-weight:600;cursor:pointer}
+footer{display:flex;gap:8px;border-top:1px solid #eee;background:#fafafa}
+input[type=text]{flex:1}
 </style></head><body>
-<header><h1 id="title">Loading…</h1><span style="font-size:11px;color:#737373">persisted</span></header>
-<main id="list"></main>
-<footer>
+<img class="hero" id="hero" alt="" style="max-height:120px"/>
+<header><h1 id="title">Loading…</h1><span class="muted">todo · persisted</span></header>
+<main id="list" style="padding:8px"></main>
+<footer style="padding:10px">
   <input id="new" type="text" placeholder="新增一筆…"/>
   <button id="add">Add</button>
 </footer>
-<script>
-async function load(){
-  const r=await fetch('/api/projects/${project.id}/preview-data');
-  const data=await r.json();
-  document.getElementById('title').textContent=data.title||'App';
-  const list=document.getElementById('list');
-  list.innerHTML='';
-  (data.todos||[]).forEach(t=>{
-    const row=document.createElement('label');
-    row.className='todo'+(t.done?' done':'');
-    row.innerHTML='<input type="checkbox"/><span></span>';
-    row.querySelector('span').textContent=t.title;
-    row.querySelector('input').checked=!!t.done;
-    row.querySelector('input').onchange=async(e)=>{
-      t.done=e.target.checked; row.classList.toggle('done',t.done); await save(data);
-    };
-    list.appendChild(row);
-  });
-  window.__data=data;
+${previewBoot(
+  project.id,
+  `document.getElementById('title').textContent=data.title||'待辦';
+document.getElementById('hero').src=data.hero||'';
+const list=document.getElementById('list');list.innerHTML='';
+(data.todos||[]).forEach(t=>{const row=document.createElement('label');row.className='todo'+(t.done?' done':'');
+row.innerHTML='<input type="checkbox"/><span></span>';row.querySelector('span').textContent=t.title;row.querySelector('input').checked=!!t.done;
+row.querySelector('input').onchange=async(e)=>{t.done=e.target.checked;await save(data)};list.appendChild(row);});
+document.getElementById('add').onclick=async()=>{const input=document.getElementById('new');const title=input.value.trim();if(!title)return;
+data.todos=data.todos||[];data.todos.push({id:String(Date.now()),title,done:false});input.value='';await save(data)};`
+)}</body></html>`;
 }
-async function save(data){
-  await fetch('/api/projects/${project.id}/preview-data',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
+
+/** Playable mini-game shell — Preview must be the product, not a todo list. */
+function gamePreviewHtml(project: Project) {
+  return `<!DOCTYPE html><html lang="zh-Hant"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>${escapeHtml(project.title)}</title>
+<style>
+${sharedPreviewCss()}
+body{background:linear-gradient(180deg,#0f172a 0%,#1e293b 55%,#334155 100%);color:#f8fafc;min-height:100vh}
+header{display:flex;justify-content:space-between;align-items:flex-end;gap:12px}
+.muted{color:#94a3b8!important}
+.board{margin:8px 16px 16px;border-radius:16px;overflow:hidden;border:1px solid #334155;background:#020617;position:relative}
+canvas{display:block;width:100%;height:360px;touch-action:none;cursor:crosshair}
+.hud{display:flex;gap:16px;font-size:13px;font-weight:600}
+.hint{padding:0 16px 16px;font-size:13px;color:#94a3b8}
+button.ghost{background:#f8fafc;color:#0f172a}
+</style></head><body>
+<header>
+  <div><h1 id="title"></h1><p class="muted" id="subtitle">點擊／拖曳瞄準後放開投籃 · 分數會留下</p></div>
+  <div class="hud"><span>得分 <b id="score">0</b></span><span>最佳 <b id="best">0</b></span><span>出手 <b id="shots">0</b></span></div>
+</header>
+<div class="board"><canvas id="c" width="720" height="360"></canvas></div>
+<p class="hint"><button type="button" class="ghost" id="reset">重設本局</button></p>
+${previewBoot(
+  project.id,
+  `
+const title=document.getElementById('title');
+const scoreEl=document.getElementById('score');
+const bestEl=document.getElementById('best');
+const shotsEl=document.getElementById('shots');
+title.textContent=data.title||'小遊戲';
+scoreEl.textContent=String(data.score||0);
+bestEl.textContent=String(data.best||0);
+shotsEl.textContent=String(data.shots||0);
+const canvas=document.getElementById('c');
+const ctx=canvas.getContext('2d');
+const W=canvas.width,H=canvas.height;
+let ball={x:W*0.2,y:H*0.78,vx:0,vy:0,r:14,flying:false};
+let aim=null;
+const hoop={x:W*0.78,y:H*0.28,r:28};
+function draw(){
+  ctx.clearRect(0,0,W,H);
+  const g=ctx.createLinearGradient(0,0,0,H);g.addColorStop(0,'#1e293b');g.addColorStop(1,'#0f172a');
+  ctx.fillStyle=g;ctx.fillRect(0,0,W,H);
+  ctx.fillStyle='#334155';ctx.fillRect(0,H-36,W,36);
+  ctx.strokeStyle='#f97316';ctx.lineWidth=6;ctx.beginPath();ctx.arc(hoop.x,hoop.y,hoop.r,0,Math.PI*2);ctx.stroke();
+  ctx.strokeStyle='#94a3b8';ctx.lineWidth=4;ctx.beginPath();ctx.moveTo(hoop.x+hoop.r,hoop.y-8);ctx.lineTo(hoop.x+hoop.r+18,hoop.y-40);ctx.stroke();
+  if(aim){ctx.strokeStyle='#38bdf8';ctx.setLineDash([6,6]);ctx.beginPath();ctx.moveTo(ball.x,ball.y);ctx.lineTo(aim.x,aim.y);ctx.stroke();ctx.setLineDash([]);}
+  ctx.fillStyle='#f97316';ctx.beginPath();ctx.arc(ball.x,ball.y,ball.r,0,Math.PI*2);ctx.fill();
+  ctx.fillStyle='rgba(255,255,255,.25)';ctx.beginPath();ctx.arc(ball.x-4,ball.y-4,4,0,Math.PI*2);ctx.fill();
 }
-document.getElementById('add').onclick=async()=>{
-  const input=document.getElementById('new');
-  const title=input.value.trim(); if(!title) return;
-  window.__data.todos.push({id:String(Date.now()),title,done:false});
-  input.value=''; await save(window.__data); load();
-};
-load();
-</script></body></html>`;
-  fs.writeFileSync(path.join(project.workspace_path, "preview.html"), html);
+function resetBall(){ball={x:W*0.2,y:H*0.78,vx:0,vy:0,r:14,flying:false};aim=null;}
+function scored(){const dx=ball.x-hoop.x,dy=ball.y-hoop.y;return Math.hypot(dx,dy)<hoop.r-4 && ball.vy>0;}
+async function tick(){
+  if(ball.flying){
+    ball.vy+=0.45;ball.x+=ball.vx;ball.y+=ball.vy;
+    if(scored()){
+      data.score=(data.score||0)+1;data.best=Math.max(data.best||0,data.score);data.shots=(data.shots||0)+1;
+      scoreEl.textContent=String(data.score);bestEl.textContent=String(data.best);shotsEl.textContent=String(data.shots);
+      await save(data);resetBall();
+    } else if(ball.y>H-40||ball.x<0||ball.x>W){
+      data.shots=(data.shots||0)+1;shotsEl.textContent=String(data.shots);await save(data);resetBall();
+    }
+  }
+  draw();requestAnimationFrame(tick);
+}
+function pos(e){const r=canvas.getBoundingClientRect();const sx=canvas.width/r.width,sy=canvas.height/r.height;const src=e.touches?e.touches[0]:e;return{x:(src.clientX-r.left)*sx,y:(src.clientY-r.top)*sy};}
+canvas.onpointerdown=(e)=>{if(ball.flying)return;canvas.setPointerCapture(e.pointerId);aim=pos(e);};
+canvas.onpointermove=(e)=>{if(!aim||ball.flying)return;aim=pos(e);};
+canvas.onpointerup=()=>{if(!aim||ball.flying)return;ball.vx=(aim.x-ball.x)*0.12;ball.vy=(aim.y-ball.y)*0.12;ball.flying=true;aim=null;};
+document.getElementById('reset').onclick=async()=>{data.score=0;scoreEl.textContent='0';await save(data);resetBall();};
+requestAnimationFrame(tick);
+`
+)}</body></html>`;
+}
+
+/** Generic product shell for ideas that are not the starter templates. */
+function appPreviewHtml(project: Project) {
+  return `<!DOCTYPE html><html lang="zh-Hant"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>${escapeHtml(project.title)}</title>
+<style>
+${sharedPreviewCss()}
+.hero-fallback{height:160px;background:linear-gradient(135deg,#e2e8f0,#f8fafc);display:grid;place-items:center;color:#64748b;font-size:13px}
+.stat{font-size:28px;font-weight:700}
+.actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+</style></head><body>
+<img class="hero" id="hero" alt=""/>
+<div class="hero-fallback" id="heroFallback" hidden>Product preview</div>
+<header><h1 id="title"></h1><p class="muted" id="blurb"></p></header>
+<section class="card">
+  <div class="muted">互動次數</div>
+  <div class="stat" id="taps">0</div>
+  <div class="actions">
+    <button type="button" id="act">主要操作</button>
+    <button type="button" id="noteBtn" style="background:#fff;color:#111;border:1px solid #e5e5e5">留下一筆備註</button>
+  </div>
+</section>
+<section id="notes" style="padding:0 16px 16px"></section>
+${previewBoot(
+  project.id,
+  `
+document.getElementById('title').textContent=data.title||'App';
+document.getElementById('blurb').textContent=data.blurb||'';
+document.getElementById('taps').textContent=String(data.taps||0);
+const hero=document.getElementById('hero');const fb=document.getElementById('heroFallback');
+if(data.hero){hero.src=data.hero;hero.onerror=()=>{hero.style.display='none';fb.hidden=false;};}else{hero.style.display='none';fb.hidden=false;}
+const notes=document.getElementById('notes');notes.innerHTML='';
+(data.notes||[]).forEach(n=>{const el=document.createElement('div');el.className='card';el.textContent=n;notes.appendChild(el);});
+document.getElementById('act').onclick=async()=>{data.taps=(data.taps||0)+1;await save(data);};
+document.getElementById('noteBtn').onclick=async()=>{const t=prompt('備註');if(!t||!t.trim())return;data.notes=data.notes||[];data.notes.unshift(t.trim());await save(data);};
+`
+)}</body></html>`;
 }
 
 function escapeHtml(s: string) {
@@ -678,6 +2034,88 @@ export function listFiles(projectId: string, rel = "") {
   });
 }
 
+const CODE_SKIP_DIRS = new Set([
+  "node_modules",
+  "dist",
+  ".vite",
+  ".git",
+  ".next",
+  "dist",
+  "build",
+  ".relay",
+  "coverage",
+]);
+
+const CODE_TEXT_EXT =
+  /\.(html?|css|js|jsx|mjs|cjs|ts|tsx|json|md|txt|svg|map|yml|yaml|toml|env|sh|gitignore)$/i;
+
+/** Full workspace text-file tree for the Code panel (not just frontend/src). */
+export function listProjectCodeFiles(projectId: string): {
+  name: string;
+  path: string;
+  type: "file";
+}[] {
+  const project = getProject(projectId);
+  if (!project) throw new Error("not_found");
+  const root = path.resolve(project.workspace_path);
+  const out: { name: string; path: string; type: "file" }[] = [];
+
+  const walk = (dir: string) => {
+    let names: string[] = [];
+    try {
+      names = fs.readdirSync(dir);
+    } catch {
+      return;
+    }
+    for (const name of names) {
+      if (name === "." || name === "..") continue;
+      if (CODE_SKIP_DIRS.has(name)) continue;
+      const full = path.join(dir, name);
+      let st: fs.Stats;
+      try {
+        st = fs.statSync(full);
+      } catch {
+        continue;
+      }
+      if (st.isDirectory()) {
+        walk(full);
+        continue;
+      }
+      if (!st.isFile()) continue;
+      if (!CODE_TEXT_EXT.test(name) && name !== "AGENTS.md" && name !== "Dockerfile") continue;
+      if (st.size > 1_500_000) continue;
+      const rel = full.slice(root.length + 1).replace(/\\/g, "/");
+      out.push({ name, path: rel, type: "file" });
+    }
+  };
+
+  walk(root);
+  out.sort((a, b) => a.path.localeCompare(b.path));
+  return out;
+}
+
+export function preferredCodeFile(projectId: string): string {
+  const files = listProjectCodeFiles(projectId).map((f) => f.path);
+  const prefer = [
+    "frontend/src/App.tsx",
+    "frontend/src/app.tsx",
+    "backend/src/server.mjs",
+    "frontend/src/main.tsx",
+    "frontend/src/index.tsx",
+    "frontend/package.json",
+    "backend/package.json",
+    "frontend/vite.config.ts",
+    "frontend/index.html",
+    "frontend/preview.html",
+    "preview.html",
+  ];
+  for (const p of prefer) {
+    if (files.includes(p)) return p;
+  }
+  const src = files.find((f) => f.startsWith("frontend/src/"));
+  return src || files[0] || "frontend/src/App.tsx";
+}
+
 export function readFileSafe(projectId: string, rel: string) {
   const project = getProject(projectId);
   if (!project) throw new Error("not_found");
@@ -688,10 +2126,21 @@ export function readFileSafe(projectId: string, rel: string) {
 export function writeFileSafe(projectId: string, rel: string, content: string) {
   const project = getProject(projectId);
   if (!project) throw new Error("not_found");
-  const target = assertInsideWorkspace(project.workspace_path, path.join(project.workspace_path, rel));
+  const normalized = rel.replace(/\\/g, "/").replace(/^\/+/, "");
+  // Root preview.html is legacy fallback only — prefer editing React sources
+  if (/^preview\.html$/i.test(normalized)) {
+    throw Object.assign(new Error("Edit frontend/src (React) instead of root preview.html"), {
+      code: "forbidden",
+    });
+  }
+  const target = assertInsideWorkspace(project.workspace_path, path.join(project.workspace_path, normalized));
   fs.mkdirSync(path.dirname(target), { recursive: true });
   fs.writeFileSync(target, content);
-  writePreviewHtml(project);
+
+  // Legacy HTML shell sync only
+  if (/^frontend\/preview\.html$/i.test(normalized)) {
+    fs.copyFileSync(target, path.join(project.workspace_path, "preview.html"));
+  }
   publish(projectId, "preview", { rev: Date.now() });
   return { ok: true, previewRev: Date.now() };
 }
@@ -742,15 +2191,18 @@ export async function generateAssetForProject(projectId: string, prompt: string,
     path.join(project.workspace_path, "assets", safeName)
   );
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  const readiness = getAssetPipelineReadiness();
+  const forceMock = config.mockHf || !readiness.ready;
   const gen = await generateImage({
     prompt,
     outPath,
     model: config.hfImageModel,
     token: config.hfToken,
-    mock: config.mockHf,
+    mock: forceMock,
   });
   if (!gen.ok) throw new Error(gen.message);
-  registerAsset(projectId, safeName, "image", gen.mock ? "system" : "huggingface", outPath, prompt);
+  // Never label HF output as higgsfield
+  registerAsset(projectId, safeName, "image", gen.mock ? "system" : "huggingface", outPath, prompt, gen.mock);
   return listAssets(projectId).find((a) => a.filename === safeName);
 }
 

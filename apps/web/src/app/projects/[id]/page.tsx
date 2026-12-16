@@ -2,6 +2,11 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
+import { STARTERS } from "@/lib/starters";
+import { StarterChips } from "@/components/StarterChips";
+import { EmptyHeroArt } from "@/components/EmptyHeroArt";
+import { FormattedMessage } from "@/components/FormattedMessage";
+import { FileTree } from "@/components/FileTree";
 
 type Message = {
   id: string;
@@ -11,7 +16,7 @@ type Message = {
   created_at: string;
 };
 
-type Asset = { id: string; filename: string; media_type: string; source: string };
+type Asset = { id: string; filename: string; media_type: string; source: string; mock?: boolean };
 type FileEntry = { name: string; path: string; type: string };
 
 export default function ProjectWorkspacePage() {
@@ -25,77 +30,341 @@ export default function ProjectWorkspacePage() {
   } | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const composerRef = useRef<HTMLTextAreaElement>(null);
+  const [composer, setComposer] = useState("");
   const [panel, setPanel] = useState<"preview" | "code" | "assets">("preview");
   const [device, setDevice] = useState<"web" | "mobile">("web");
   const [previewRev, setPreviewRev] = useState(0);
-  const [scopeOpen, setScopeOpen] = useState(false);
-  const [scope, setScope] = useState<{ build: string[]; skip: string[]; title: string } | null>(null);
   const [assets, setAssets] = useState<Asset[]>([]);
   const [assetFilter, setAssetFilter] = useState("all");
   const [files, setFiles] = useState<FileEntry[]>([]);
-  const [filePath, setFilePath] = useState("frontend/src/store.ts");
+  const [filePath, setFilePath] = useState("");
   const [fileContent, setFileContent] = useState("");
   const [busy, setBusy] = useState(false);
   const [statusNote, setStatusNote] = useState("Draft");
+  const [pendingConfirmId, setPendingConfirmId] = useState<string | null>(null);
+  const [assetReady, setAssetReady] = useState<boolean | null>(null);
+  const [chatWidth, setChatWidth] = useState(360);
+  const [draggingSplit, setDraggingSplit] = useState(false);
+  const splitRef = useRef<HTMLDivElement>(null);
+  const chatWidthRef = useRef(360);
+  const [previewSrc, setPreviewSrc] = useState<string | null>(null);
+  const previewIframeRef = useRef<HTMLIFrameElement>(null);
+  const previewBlobRef = useRef<string | null>(null);
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState("");
+  const titleInputRef = useRef<HTMLInputElement>(null);
+  const cancelTitleEditRef = useRef(false);
+  /** Avoid empty-state flash before first project fetch settles. */
+  const [bootstrapped, setBootstrapped] = useState(false);
+
+  const emptyChat = useMemo(
+    () =>
+      bootstrapped &&
+      !messages.some((m) => m.role === "user") &&
+      !["awaiting_confirm", "running", "ready", "failed", "verifying", "cancelled"].includes(
+        project?.status || statusNote
+      ),
+    [bootstrapped, messages, project?.status, statusNote]
+  );
+
+  /** Confirm CTA only after Mike has asked clarify questions (not while still "understanding…"). */
+  const clarifyReady = useMemo(() => {
+    if (project?.status !== "awaiting_confirm") return false;
+    return messages.some((m) => {
+      if (m.role !== "mike") return false;
+      try {
+        const a = m.activity_json ? JSON.parse(m.activity_json) : null;
+        return a?.type === "clarify" && (a?.stage === "questions" || a?.ack === true || a?.stage === "fallback");
+      } catch {
+        return false;
+      }
+    });
+  }, [project?.status, messages]);
+
+  const clarifyPending = project?.status === "awaiting_confirm" && !clarifyReady;
+
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem("relay.split.chatWidth");
+      if (saved) {
+        const n = Number(saved);
+        if (Number.isFinite(n) && n >= 240 && n <= 720) {
+          setChatWidth(n);
+          chatWidthRef.current = n;
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!draggingSplit) return;
+    const onMove = (e: PointerEvent) => {
+      const root = splitRef.current;
+      if (!root) return;
+      const rect = root.getBoundingClientRect();
+      const next = Math.round(e.clientX - rect.left);
+      const min = 240;
+      const max = Math.min(720, Math.floor(rect.width * 0.7));
+      const clamped = Math.max(min, Math.min(max, next));
+      chatWidthRef.current = clamped;
+      setChatWidth(clamped);
+    };
+    const onUp = () => {
+      setDraggingSplit(false);
+      try {
+        localStorage.setItem("relay.split.chatWidth", String(chatWidthRef.current));
+      } catch {
+        /* ignore */
+      }
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+    };
+  }, [draggingSplit]);
 
   const load = useCallback(async () => {
     const res = await fetch(`/api/projects/${id}`);
-    if (!res.ok) return;
+    if (!res.ok) {
+      setBootstrapped(true);
+      return;
+    }
     const data = await res.json();
     setProject(data.project);
     setMessages(data.messages || []);
     setAssets(data.assets || []);
     setStatusNote(data.project.status);
-    if (data.project.status === "awaiting_confirm") setScopeOpen(true);
-    else setScopeOpen(false);
+    if (data.assetPipeline) setAssetReady(Boolean(data.assetPipeline.ready));
+    // Restore ambiguous intent CTA only while still drafting (not during scope clarify)
+    const msgs: Message[] = data.messages || [];
+    if (["awaiting_confirm", "running", "ready", "verifying"].includes(data.project.status)) {
+      setPendingConfirmId(null);
+    } else {
+      const pending = [...msgs].reverse().find((m) => {
+        if (m.role !== "user") return false;
+        try {
+          const a = m.activity_json ? JSON.parse(m.activity_json) : null;
+          return a?.type === "intent" && a?.result === "ambiguous";
+        } catch {
+          return false;
+        }
+      });
+      setPendingConfirmId(pending?.id || null);
+    }
+    setBootstrapped(true);
   }, [id]);
 
   useEffect(() => {
-    load();
+    setBootstrapped(false);
+    setProject(null);
+    setMessages([]);
+    setPendingConfirmId(null);
+    setStatusNote("draft");
+    void load();
   }, [load]);
 
   useEffect(() => {
     const es = new EventSource(`/api/projects/${id}/events`);
+    let reloadTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleReload = () => {
+      if (reloadTimer) return;
+      reloadTimer = setTimeout(() => {
+        reloadTimer = null;
+        load();
+      }, 200);
+    };
     es.onmessage = (ev) => {
       try {
         const payload = JSON.parse(ev.data);
-        if (payload.event === "message" || payload.event === "run_status" || payload.event === "attempt") {
-          load();
+        const data = payload.data || {};
+        // Immediate patch so final reply isn't lost behind debounced reload
+        if (payload.event === "message" && data.id && (data.updated || data.body != null || data.activity_json != null)) {
+          setMessages((prev) => {
+            const idx = prev.findIndex((m) => m.id === data.id);
+            if (idx < 0) {
+              scheduleReload();
+              return prev;
+            }
+            const next = [...prev];
+            const cur = next[idx]!;
+            next[idx] = {
+              ...cur,
+              body: typeof data.body === "string" ? data.body : cur.body,
+              activity_json:
+                typeof data.activity_json === "string" || data.activity_json === null
+                  ? data.activity_json
+                  : data.activity !== undefined
+                    ? JSON.stringify(data.activity)
+                    : cur.activity_json,
+            };
+            return next;
+          });
+        }
+        // message/activity: live Cursor stream updates (clarify + implement)
+        if (
+          payload.event === "message" ||
+          payload.event === "run_status" ||
+          payload.event === "attempt" ||
+          payload.event === "activity"
+        ) {
+          scheduleReload();
         }
         if (payload.event === "preview") setPreviewRev((n) => n + 1);
-        if (payload.event === "run_status" && payload.data?.status === "awaiting_confirm") {
-          setScopeOpen(true);
-        }
-        if (payload.event === "attempt" && payload.data?.type === "attempt_started" && payload.data?.attemptNo > 1) {
-          setStatusNote(`Auto-retry #${payload.data.attemptNo}`);
+        if (payload.event === "attempt" && data?.type === "attempt_started" && data?.attemptNo > 1) {
+          setStatusNote(`Auto-retry #${data.attemptNo}`);
         }
       } catch {
         /* ignore */
       }
     };
-    return () => es.close();
+    return () => {
+      if (reloadTimer) clearTimeout(reloadTimer);
+      es.close();
+    };
   }, [id, load]);
+
+  // While Mike is still clarifying, poll so a missed SSE frame can't leave the UI stuck on steps-only
+  useEffect(() => {
+    if (!bootstrapped || !clarifyPending) return;
+    const t = setInterval(() => {
+      void load();
+    }, 1500);
+    return () => clearInterval(t);
+  }, [bootstrapped, clarifyPending, load]);
 
   useEffect(() => {
     if (panel === "code") {
-      fetch(`/api/projects/${id}/files?path=frontend/src`)
+      fetch(`/api/projects/${id}/files?tree=1`)
         .then((r) => r.json())
-        .then((d) => setFiles(d.entries || []))
+        .then((d) => {
+          const entries = (d.entries || []).filter((e: FileEntry) => e.type === "file");
+          setFiles(entries);
+          const nextPath =
+            filePath && entries.some((e: FileEntry) => e.path === filePath)
+              ? filePath
+              : String(d.preferred || entries[0]?.path || "");
+          if (nextPath && nextPath !== filePath) setFilePath(nextPath);
+        })
         .catch(() => setFiles([]));
-      fetch(`/api/projects/${id}/files?file=${encodeURIComponent(filePath)}`)
-        .then((r) => r.json())
-        .then((d) => setFileContent(d.content || ""))
-        .catch(() => setFileContent(""));
     }
     if (panel === "assets") {
       fetch(`/api/projects/${id}/assets?type=${assetFilter}`)
         .then((r) => r.json())
         .then((d) => setAssets(d.assets || []));
     }
-  }, [panel, id, filePath, assetFilter, previewRev]);
+  }, [panel, id, assetFilter, previewRev]);
+
+  useEffect(() => {
+    if (panel !== "code" || !filePath) return;
+    fetch(`/api/projects/${id}/files?file=${encodeURIComponent(filePath)}`)
+      .then((r) => r.json())
+      .then((d) => setFileContent(d.content || ""))
+      .catch(() => setFileContent(""));
+  }, [panel, id, filePath, previewRev]);
+
+  // Preview: prefer Vite dist via /app; legacy HTML shell via opaque blob (2B)
+  useEffect(() => {
+    let cancelled = false;
+    const waiting = statusNote === "draft" || statusNote === "awaiting_confirm";
+    const revokeBlob = () => {
+      if (previewBlobRef.current) {
+        URL.revokeObjectURL(previewBlobRef.current);
+        previewBlobRef.current = null;
+      }
+    };
+    if (waiting || panel !== "preview") {
+      revokeBlob();
+      setPreviewSrc(null);
+      return;
+    }
+    (async () => {
+      try {
+        const appUrl = `/api/projects/${id}/app/?r=${previewRev}`;
+        const appProbe = await fetch(appUrl, { method: "GET", credentials: "same-origin" });
+        if (cancelled) return;
+        if (appProbe.ok) {
+          revokeBlob();
+          setPreviewSrc(appUrl);
+          return;
+        }
+
+        const res = await fetch(`/api/projects/${id}/preview-html?r=${previewRev}`);
+        const ct = res.headers.get("content-type") || "";
+        if (ct.includes("application/json")) {
+          const meta = (await res.json()) as { mode?: string; path?: string };
+          if (cancelled) return;
+          if (meta.mode === "app" && meta.path) {
+            revokeBlob();
+            setPreviewSrc(`${meta.path}?r=${previewRev}`);
+          } else {
+            setPreviewSrc(null);
+          }
+          return;
+        }
+        const html = await res.text();
+        if (cancelled) return;
+        const withBase = /<base\s/i.test(html)
+          ? html
+          : html.replace(/<head([^>]*)>/i, `<head$1><base href="${window.location.origin}/">`);
+        const blob = new Blob([withBase], { type: "text/html" });
+        const createdUrl = URL.createObjectURL(blob);
+        revokeBlob();
+        previewBlobRef.current = createdUrl;
+        setPreviewSrc(createdUrl);
+      } catch {
+        if (!cancelled) {
+          revokeBlob();
+          setPreviewSrc(null);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [id, previewRev, statusNote, panel]);
+
+  // Parent proxies preview API calls (opaque iframe cannot use cookies/same-origin fetch)
+  useEffect(() => {
+    const onMsg = async (ev: MessageEvent) => {
+      const d = ev.data;
+      if (!d || d.type !== "relay-preview-request") return;
+      if (d.projectId !== id) return;
+      if (previewIframeRef.current && ev.source !== previewIframeRef.current.contentWindow) return;
+      try {
+        const res = await fetch(String(d.path), {
+          method: d.method || "GET",
+          credentials: "same-origin",
+          headers: d.body != null ? { "Content-Type": "application/json" } : undefined,
+          body: d.body != null ? JSON.stringify(d.body) : undefined,
+        });
+        const body = await res.json().catch(() => null);
+        (ev.source as WindowProxy | null)?.postMessage(
+          { type: "relay-preview-result", id: d.id, ok: res.ok, body, error: res.ok ? null : "fail" },
+          "*"
+        );
+      } catch (e) {
+        (ev.source as WindowProxy | null)?.postMessage(
+          { type: "relay-preview-result", id: d.id, ok: false, error: e instanceof Error ? e.message : String(e) },
+          "*"
+        );
+      }
+    };
+    window.addEventListener("message", onMsg);
+    return () => window.removeEventListener("message", onMsg);
+  }, [id]);
 
   async function send() {
-    const text = (composerRef.current?.value || "").trim();
+    const text = composer.trim();
     if (!text || busy) return;
     setBusy(true);
     try {
@@ -109,27 +378,56 @@ export default function ProjectWorkspacePage() {
         alert(data.error?.message || "Failed");
         return;
       }
-      if (composerRef.current) composerRef.current.value = "";
-      if (data.scope) setScope(data.scope);
-      if (data.awaitingConfirm) setScopeOpen(true);
+      setComposer("");
+      if (data.needsIntentConfirm && data.messageId) setPendingConfirmId(data.messageId);
+      else setPendingConfirmId(null);
       await load();
     } finally {
       setBusy(false);
     }
   }
 
-  async function confirm() {
-    setScopeOpen(false);
-    setStatusNote("running");
-    await fetch(`/api/projects/${id}/confirm`, { method: "POST" });
-    await load();
+  async function confirmIntent(yes: boolean) {
+    if (!pendingConfirmId || busy) return;
+    setBusy(true);
+    try {
+      const res = await fetch(`/api/projects/${id}/intent/confirm`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ messageId: pendingConfirmId, confirm: yes }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        alert(data.error?.message || "Failed");
+        return;
+      }
+      setPendingConfirmId(null);
+      await load();
+    } finally {
+      setBusy(false);
+    }
   }
 
-  async function revise() {
-    setScopeOpen(false);
-    await fetch(`/api/projects/${id}/revise`, { method: "POST" });
-    await load();
-    composerRef.current?.focus();
+  async function sendScopeConfirm() {
+    if (busy) return;
+    setComposer("確認開始建置");
+    setBusy(true);
+    try {
+      const res = await fetch(`/api/projects/${id}/messages`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: "確認開始建置" }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        alert(data.error?.message || "Failed");
+        return;
+      }
+      setComposer("");
+      await load();
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function saveFile() {
@@ -149,10 +447,52 @@ export default function ProjectWorkspacePage() {
     alert(`Share link copied:\n${url}`);
   }
 
-  const previewSrc = useMemo(
-    () => `/api/projects/${id}/preview-html?r=${previewRev}`,
-    [id, previewRev]
-  );
+  function beginEditTitle() {
+    if (!project) return;
+    setTitleDraft(project.title || "");
+    setEditingTitle(true);
+    requestAnimationFrame(() => {
+      titleInputRef.current?.focus();
+      titleInputRef.current?.select();
+    });
+  }
+
+  async function commitTitle() {
+    if (!project) return;
+    if (cancelTitleEditRef.current) {
+      cancelTitleEditRef.current = false;
+      setEditingTitle(false);
+      setTitleDraft(project.title || "");
+      return;
+    }
+    const next = titleDraft.trim().replace(/\s+/g, " ");
+    setEditingTitle(false);
+    if (!next || next === project.title) {
+      setTitleDraft(project.title || "");
+      return;
+    }
+    const previous = project.title;
+    setProject((p) => (p ? { ...p, title: next } : p));
+    try {
+      const res = await fetch(`/api/projects/${id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: next }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setProject((p) => (p ? { ...p, title: previous } : p));
+        alert(data.error?.message || "Failed to rename");
+        return;
+      }
+      if (data.project?.title) {
+        setProject((p) => (p ? { ...p, title: data.project.title } : p));
+      }
+    } catch {
+      setProject((p) => (p ? { ...p, title: previous } : p));
+      alert("Failed to rename");
+    }
+  }
 
   return (
     <div className="flex h-screen flex-col bg-neutral-100">
@@ -162,7 +502,38 @@ export default function ProjectWorkspacePage() {
         </button>
         <div className="grid h-7 w-7 place-items-center rounded-lg bg-neutral-900 text-xs font-bold text-white">R</div>
         <div className="text-sm font-semibold">Relay</div>
-        <div className="max-w-[200px] truncate text-sm font-medium text-neutral-700">{project?.title || "…"}</div>
+        {editingTitle ? (
+          <input
+            ref={titleInputRef}
+            value={titleDraft}
+            maxLength={80}
+            aria-label="Project title"
+            className="max-w-[240px] rounded-md border border-neutral-300 bg-white px-2 py-1 text-sm font-medium text-neutral-900 outline-none ring-neutral-400 focus:ring-2"
+            onChange={(e) => setTitleDraft(e.target.value)}
+            onBlur={() => void commitTitle()}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if (e.key === "Enter") {
+                e.preventDefault();
+                (e.target as HTMLInputElement).blur();
+              }
+              if (e.key === "Escape") {
+                e.preventDefault();
+                cancelTitleEditRef.current = true;
+                (e.target as HTMLInputElement).blur();
+              }
+            }}
+          />
+        ) : (
+          <button
+            type="button"
+            title="Rename project"
+            onClick={beginEditTitle}
+            className="max-w-[200px] truncate rounded-md px-1.5 py-0.5 text-left text-sm font-medium text-neutral-700 hover:bg-neutral-100"
+          >
+            {project?.title || "…"}
+          </button>
+        )}
         <span
           className={`rounded-full px-2.5 py-1 text-xs font-semibold ${
             statusNote === "ready"
@@ -177,8 +548,32 @@ export default function ProjectWorkspacePage() {
           {statusNote}
         </span>
         <div className="flex-1" />
+        {assetReady === false && (
+          <span className="rounded-full bg-neutral-100 px-2.5 py-1 text-[11px] font-semibold text-neutral-600" title="Higgsfield not verified on Relay path">
+            assets: not ready
+          </span>
+        )}
+        {assetReady === true && (
+          <span className="rounded-full bg-green-50 px-2.5 py-1 text-[11px] font-semibold text-green-700">assets: ready</span>
+        )}
         <button type="button" onClick={share} className="rounded-lg border border-neutral-200 bg-white px-3 py-1.5 text-sm font-semibold">
           Share
+        </button>
+        <button
+          type="button"
+          className="rounded-lg border border-neutral-200 px-3 py-1.5 text-sm font-semibold text-neutral-600 hover:border-red-200 hover:bg-red-50 hover:text-red-700"
+          onClick={async () => {
+            if (!confirm(`Delete “${project?.title || "Untitled"}”? This cannot be undone.`)) return;
+            const res = await fetch(`/api/projects/${id}`, { method: "DELETE" });
+            if (!res.ok) {
+              const data = await res.json().catch(() => ({}));
+              alert(data.error?.message || "Delete failed");
+              return;
+            }
+            router.push("/");
+          }}
+        >
+          Delete
         </button>
         {(project?.status === "running" || project?.status === "awaiting_confirm") && (
           <button
@@ -200,38 +595,148 @@ export default function ProjectWorkspacePage() {
         )}
       </header>
 
-      <div className="grid min-h-0 flex-1 grid-cols-1 md:grid-cols-[360px_1fr]">
-        <aside className="flex min-h-0 flex-col border-r border-neutral-200 bg-neutral-50">
+      {!bootstrapped ? (
+        <div className="flex min-h-0 flex-1 flex-col md:flex-row" aria-busy="true" aria-label="Loading project">
+          <aside
+            className="flex min-h-0 w-full flex-col border-b border-neutral-200 bg-neutral-50 md:w-[360px] md:shrink-0 md:border-b-0"
+          >
+            <div className="min-h-0 flex-1 space-y-3 overflow-hidden p-3">
+              <div className="h-16 animate-pulse rounded-2xl bg-neutral-200/80" />
+              <div className="h-24 animate-pulse rounded-2xl bg-neutral-200/60" />
+              <div className="h-20 animate-pulse rounded-2xl bg-neutral-200/50" />
+            </div>
+            <div className="p-3">
+              <div className="h-12 animate-pulse rounded-2xl border border-neutral-200 bg-white" />
+            </div>
+          </aside>
+          <div className="hidden min-h-0 flex-1 flex-col bg-white md:flex">
+            <div className="flex gap-2 border-b border-neutral-200 px-3 py-2">
+              <div className="h-7 w-16 animate-pulse rounded-md bg-neutral-100" />
+              <div className="h-7 w-16 animate-pulse rounded-md bg-neutral-100" />
+              <div className="h-7 w-16 animate-pulse rounded-md bg-neutral-100" />
+            </div>
+            <div className="m-3 min-h-0 flex-1 animate-pulse rounded-2xl border border-neutral-100 bg-neutral-50" />
+          </div>
+        </div>
+      ) : emptyChat ? (
+        <div className="flex min-h-0 flex-1 flex-col items-center justify-center bg-[radial-gradient(ellipse_at_top,_#fafafa_0%,_#f5f5f5_55%,_#eeeeee_100%)] px-4 pb-16">
+          <EmptyHeroArt />
+          <h1 className="mt-6 text-2xl font-semibold tracking-tight text-neutral-900">Relay</h1>
+          <p className="mt-2 max-w-md text-center text-sm text-neutral-500">
+            Describe an app to build — or pick a starter. The team decides when a message is an idea.
+          </p>
+          <div className="mt-6 w-full max-w-xl">
+            <StarterChips
+              starters={STARTERS}
+              selectedText={composer}
+              onSelect={(fullText) => {
+                setComposer(fullText);
+                composerRef.current?.focus();
+              }}
+            />
+            <div className="mt-4 flex items-end gap-2 rounded-2xl border border-neutral-200 bg-white p-2 shadow-sm">
+              <textarea
+                ref={composerRef}
+                className="min-h-[52px] flex-1 resize-none bg-transparent p-2 text-sm outline-none"
+                placeholder="Ask the team to bring your idea to life"
+                value={composer}
+                onChange={(e) => setComposer(e.target.value)}
+                onKeyDown={(e) => {
+                  // IME composing (pinyin etc.): Enter confirms candidate, don't send
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    send();
+                  }
+                }}
+              />
+              <button
+                type="button"
+                disabled={busy}
+                onClick={send}
+                className="grid h-9 w-9 place-items-center rounded-full bg-neutral-900 text-white disabled:opacity-40"
+              >
+                ↑
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : (
+      <div ref={splitRef} className="flex min-h-0 flex-1 flex-col md:flex-row">
+        <aside
+          className="flex min-h-0 w-full flex-col border-b border-neutral-200 bg-neutral-50 md:w-[var(--relay-chat-w)] md:shrink-0 md:border-b-0"
+          style={{ ["--relay-chat-w" as string]: `${chatWidth}px` }}
+        >
           <div className="min-h-0 flex-1 space-y-4 overflow-auto p-3">
             {messages.map((m) => (
               <MessageBubble key={m.id} message={m} />
             ))}
+            {pendingConfirmId && (
+              <div className="flex gap-2">
+                <button type="button" className="rounded-lg bg-neutral-900 px-3 py-1.5 text-xs font-semibold text-white" onClick={() => confirmIntent(true)}>
+                  確認以此為構想
+                </button>
+                <button type="button" className="rounded-lg border border-neutral-200 px-3 py-1.5 text-xs" onClick={() => confirmIntent(false)}>
+                  先不要
+                </button>
+              </div>
+            )}
+            {clarifyPending &&
+              !messages.some((m) => {
+                try {
+                  const a = m.activity_json ? JSON.parse(m.activity_json) : null;
+                  return a?.type === "clarify" && a?.live && (a?.steps?.length || 0) > 0;
+                } catch {
+                  return false;
+                }
+              }) && (
+              <div className="rounded-xl border border-neutral-200 bg-neutral-50 px-3 py-2 text-xs text-neutral-600">
+                Mike 正在理解構想並準備對齊問題，請稍候…
+              </div>
+            )}
+            {clarifyReady && (
+              <div className="rounded-xl border border-amber-200 bg-amber-50/80 px-3 py-2 text-xs text-amber-900">
+                對齊後可點下方開始，或在對話輸入「確認開始建置」。
+                <div className="mt-2">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    className="rounded-lg bg-neutral-900 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-40"
+                    onClick={() => void sendScopeConfirm()}
+                  >
+                    確認開始建置
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
-          <div className="flex flex-wrap gap-2 px-3 pb-2">
-            {["加上到期日與提醒", "匯出 JSON 備份", "優化 Mobile 預覽排版"].map((c) => (
-              <button
-                key={c}
-                type="button"
-                className="rounded-full border border-neutral-200 bg-white px-3 py-1.5 text-xs text-neutral-700"
-                onClick={() => {
-                  if (composerRef.current) {
-                    composerRef.current.value = c;
-                    composerRef.current.focus();
-                  }
-                }}
-              >
-                {c}
-              </button>
-            ))}
-          </div>
+          {project?.status === "ready" && (
+            <div className="flex flex-wrap gap-2 px-3 pb-2">
+              {["加上到期日與提醒", "匯出 JSON 備份", "優化 Mobile 預覽排版"].map((c) => (
+                <button
+                  key={c}
+                  type="button"
+                  className="rounded-full border border-neutral-200 bg-white px-3 py-1.5 text-xs text-neutral-700"
+                  onClick={() => {
+                    setComposer(c);
+                    composerRef.current?.focus();
+                  }}
+                >
+                  {c}
+                </button>
+              ))}
+            </div>
+          )}
           <div className="p-3">
             <div className="flex items-end gap-2 rounded-2xl border border-neutral-200 bg-white p-2 shadow-sm">
               <textarea
                 ref={composerRef}
                 className="min-h-[44px] flex-1 resize-none bg-transparent p-2 text-sm outline-none"
                 placeholder="Ask the team to bring your idea to life"
-                defaultValue=""
+                value={composer}
+                onChange={(e) => setComposer(e.target.value)}
                 onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                   if (e.key === "Enter" && !e.shiftKey) {
                     e.preventDefault();
                     send();
@@ -250,7 +755,37 @@ export default function ProjectWorkspacePage() {
           </div>
         </aside>
 
-        <section className="flex min-h-0 flex-col">
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize chat and preview"
+          aria-valuenow={chatWidth}
+          tabIndex={0}
+          className={`relative hidden w-1.5 shrink-0 cursor-col-resize bg-neutral-200 transition-colors hover:bg-neutral-400 md:block ${draggingSplit ? "bg-neutral-500" : ""}`}
+          onPointerDown={(e) => {
+            e.preventDefault();
+            (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
+            setDraggingSplit(true);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+              setChatWidth((w) => {
+                const next = e.key === "ArrowLeft" ? Math.max(240, w - 16) : Math.min(720, w + 16);
+                chatWidthRef.current = next;
+                try {
+                  localStorage.setItem("relay.split.chatWidth", String(next));
+                } catch {
+                  /* ignore */
+                }
+                return next;
+              });
+            }
+          }}
+        >
+          <span className="pointer-events-none absolute inset-y-0 -left-1 -right-1" />
+        </div>
+
+        <section className="flex min-h-0 min-w-0 flex-1 flex-col">
           <div className="flex items-center gap-1 border-b border-neutral-200 bg-white px-2">
             {(
               [
@@ -294,27 +829,41 @@ export default function ProjectWorkspacePage() {
           <div className="min-h-0 flex-1 p-3">
             {panel === "preview" && (
               <div className={`mx-auto h-full overflow-hidden rounded-2xl border border-neutral-200 bg-white shadow-sm ${device === "mobile" ? "max-w-[390px]" : "w-full"}`}>
-                <iframe title="preview" src={previewSrc} className="h-full w-full border-0" />
+                {statusNote === "draft" || statusNote === "awaiting_confirm" ? (
+                  <div className="grid h-full place-items-center p-6 text-center">
+                    <div>
+                      <EmptyHeroArt variant="panel" />
+                      <p className="mt-4 text-sm font-medium text-neutral-700">
+                        {statusNote === "awaiting_confirm" ? "跟 Mike 在對話裡對齊範圍" : "Waiting for build"}
+                      </p>
+                      <p className="mt-1 text-xs text-neutral-500">
+                        {statusNote === "awaiting_confirm"
+                          ? "直接回覆客製細節，確認後開始建置；Preview 會在實現完成後出現。"
+                          : "Preview appears after the team finishes implementing."}
+                      </p>
+                    </div>
+                  </div>
+                ) : (
+                  <iframe
+                    ref={previewIframeRef}
+                    title="preview"
+                    src={previewSrc || "about:blank"}
+                    className="h-full w-full border-0"
+                    sandbox="allow-scripts allow-forms"
+                    referrerPolicy="no-referrer"
+                  />
+                )}
               </div>
             )}
             {panel === "code" && (
-              <div className="grid h-full grid-cols-[220px_1fr] overflow-hidden rounded-2xl border border-neutral-200 bg-white">
-                <div className="overflow-auto border-r border-neutral-200 bg-neutral-50 p-2 text-sm">
-                  {files.map((f) => (
-                    <button
-                      key={f.path}
-                      type="button"
-                      className={`block w-full rounded-md px-2 py-1.5 text-left ${filePath.endsWith(f.name) ? "bg-neutral-200" : "hover:bg-neutral-100"}`}
-                      onClick={() => {
-                        if (f.type === "file") setFilePath(f.path.startsWith("frontend") ? f.path : `frontend/src/${f.name}`);
-                      }}
-                    >
-                      {f.name}
-                    </button>
-                  ))}
+              <div className="grid h-full grid-cols-[260px_1fr] overflow-hidden rounded-2xl border border-neutral-200 bg-white">
+                <div className="overflow-auto border-r border-neutral-200 bg-neutral-50 px-1 py-1">
+                  <FileTree files={files} activePath={filePath} onSelect={setFilePath} />
                 </div>
                 <div className="flex min-h-0 flex-col">
-                  <div className="border-b border-neutral-200 px-3 py-2 font-mono text-xs text-neutral-500">{filePath}</div>
+                  <div className="border-b border-neutral-200 px-3 py-2 font-mono text-xs text-neutral-500">
+                    {filePath || "—"}
+                  </div>
                   <textarea
                     className="min-h-0 flex-1 resize-none p-3 font-mono text-xs outline-none"
                     value={fileContent}
@@ -340,53 +889,41 @@ export default function ProjectWorkspacePage() {
                 <div className="grid grid-cols-2 gap-3 md:grid-cols-3">
                   {assets.map((a) => (
                     <article key={a.id} className="overflow-hidden rounded-xl border border-neutral-200">
-                      <div className="grid aspect-video place-items-center bg-neutral-100 text-xs font-bold uppercase text-neutral-500">
-                        {a.media_type}
+                      <div className="aspect-video bg-neutral-100">
+                        {a.media_type === "image" ? (
+                          // eslint-disable-next-line @next/next/no-img-element
+                          <img
+                            src={`/api/projects/${id}/assets/file?name=${encodeURIComponent(a.filename)}`}
+                            alt={a.filename}
+                            className="h-full w-full object-cover"
+                          />
+                        ) : (
+                          <div className="grid h-full place-items-center text-xs font-bold uppercase text-neutral-500">{a.media_type}</div>
+                        )}
                       </div>
                       <div className="p-3">
                         <p className="text-sm font-semibold break-all">{a.filename}</p>
-                        <p className="text-xs text-neutral-500">{a.source}</p>
+                        <p className="text-xs text-neutral-500">
+                          {a.source}
+                          {a.mock ? " · mock" : ""}
+                        </p>
                       </div>
                     </article>
                   ))}
-                  {!assets.length && <p className="col-span-full py-10 text-center text-sm text-neutral-500">No assets in this filter yet.</p>}
+                  {!assets.length && (
+                    <div className="col-span-full py-10 text-center">
+                      <EmptyHeroArt variant="panel" />
+                      <p className="mt-3 text-sm text-neutral-500">No assets in this filter yet.</p>
+                    </div>
+                  )}
                 </div>
               </div>
             )}
           </div>
         </section>
       </div>
-
-      {scopeOpen && (
-        <div className="fixed inset-0 z-50 grid place-items-center bg-black/35 p-5">
-          <div className="w-full max-w-md rounded-2xl bg-white p-5 shadow-xl">
-            <h2 className="text-xl font-semibold">Confirm scope</h2>
-            <p className="mt-2 text-sm text-neutral-500">唯一人工門檻。確認後 Alex（Cursor）會自動實現。</p>
-            <div className="mt-4 rounded-xl border border-neutral-200 bg-neutral-50 p-3 text-sm leading-relaxed">
-              <strong>Build</strong>
-              <ul className="mt-1 list-disc pl-5">
-                {(scope?.build || ["核心互動", "持久化", "乾淨 UI"]).map((b) => (
-                  <li key={b}>{b}</li>
-                ))}
-              </ul>
-              <strong className="mt-3 block">Skip</strong>
-              <ul className="mt-1 list-disc pl-5">
-                {(scope?.skip || ["登入", "即時協作"]).map((b) => (
-                  <li key={b}>{b}</li>
-                ))}
-              </ul>
-            </div>
-            <div className="mt-4 flex justify-end gap-2">
-              <button type="button" className="rounded-lg border border-neutral-200 px-3 py-2 text-sm" onClick={revise}>
-                Revise
-              </button>
-              <button type="button" className="rounded-lg bg-neutral-900 px-3 py-2 text-sm font-semibold text-white" onClick={confirm}>
-                Confirm & build
-              </button>
-            </div>
-          </div>
-        </div>
       )}
+
     </div>
   );
 }
@@ -395,12 +932,18 @@ function MessageBubble({ message }: { message: Message }) {
   if (message.role === "user") {
     return (
       <div className="ml-auto max-w-[90%] rounded-2xl rounded-br-md bg-neutral-900 px-3.5 py-2.5 text-sm leading-relaxed text-white">
-        {message.body}
+        <FormattedMessage text={message.body} className="text-white [&_strong]:text-white" />
       </div>
     );
   }
-  let activity: { steps?: { text: string; action?: { label: string; more?: number } }[]; processed?: number; version?: string } | null =
-    null;
+  let activity: {
+    steps?: { text: string; action?: { label: string; more?: number } }[];
+    processed?: number;
+    version?: string;
+    type?: string;
+    stage?: string;
+    live?: boolean;
+  } | null = null;
   try {
     activity = message.activity_json ? JSON.parse(message.activity_json) : null;
   } catch {
@@ -410,8 +953,31 @@ function MessageBubble({ message }: { message: Message }) {
   const role = message.role === "mike" ? "Team Leader" : message.role === "alex" ? "Engineer" : "Relay";
   const color = message.role === "mike" ? "bg-indigo-500" : message.role === "alex" ? "bg-sky-500" : "bg-neutral-500";
 
+  const meaningfulSteps = (activity?.steps || [])
+    .map((s) => ({ text: (s.text || "").trim() }))
+    .filter((s) => s.text.length >= 2);
+  const live =
+    Boolean(activity?.live) ||
+    activity?.stage === "running" ||
+    activity?.stage === "agent_running";
+  // Show Cursor stream for clarify (live) and implement steps
+  const showSteps =
+    meaningfulSteps.length > 0 &&
+    (activity?.type !== "clarify" || live || activity?.stage === "agent_running" || (activity?.steps?.length || 0) > 1);
+
+  // Steps happened while the agent was working — show them before the final reply (time order)
+  const bodyTrim = (message.body || "").trim();
+  const looksLikeProgressOnly =
+    bodyTrim.length < 16 ||
+    /^[…．.\s（）0-9]*$/.test(bodyTrim) ||
+    /^正在理解/.test(bodyTrim) ||
+    /steps）$/.test(bodyTrim) ||
+    /^…（\d+）$/.test(bodyTrim);
+  // Never hide a real reply; only suppress progress placeholders while live
+  const showBody = Boolean(bodyTrim) && !(live && looksLikeProgressOnly);
+
   return (
-    <div className="space-y-2">
+    <div className="max-w-[95%] space-y-2">
       <div className="flex items-center gap-2 text-xs text-neutral-500">
         <span className={`grid h-6 w-6 place-items-center rounded-full text-[10px] font-bold text-white ${color}`}>
           {name[0]}
@@ -419,27 +985,24 @@ function MessageBubble({ message }: { message: Message }) {
         <strong className="text-neutral-900">{name}</strong>
         <span>| {role}</span>
       </div>
-      <p className="text-sm leading-relaxed text-neutral-700">{message.body}</p>
-      {activity?.steps && (
-        <details open className="overflow-hidden rounded-xl border border-neutral-200 bg-white">
-          <summary className="cursor-pointer list-none px-3 py-2.5 text-sm font-semibold">
-            Processed {activity.processed || activity.steps.length} steps
+      {showSteps && (
+        <details open={live || undefined} className="overflow-hidden rounded-xl border border-neutral-200 bg-white">
+          <summary className="cursor-pointer list-none px-3 py-2.5 text-sm font-semibold text-neutral-700">
+            {live ? `進行中 · ${meaningfulSteps.length} steps` : `${meaningfulSteps.length} steps`}
           </summary>
-          <div className="space-y-3 border-t border-neutral-100 px-3 py-3">
-            {activity.steps.map((s, i) => (
-              <div key={i} className="relative border-l border-dashed border-neutral-300 pl-3">
-                <p className="text-sm text-neutral-700">{s.text}</p>
-                {s.action && (
-                  <div className="mt-2 flex items-center gap-2 rounded-lg border border-neutral-200 px-2.5 py-2 text-xs font-medium">
-                    <span className="grid h-6 w-6 place-items-center rounded-md bg-neutral-100">⌘</span>
-                    <span className="flex-1">{s.action.label}</span>
-                    {s.action.more ? <span className="text-neutral-400">Show {s.action.more} more</span> : null}
-                  </div>
-                )}
+          <div className="max-h-64 space-y-2 overflow-auto border-t border-neutral-100 px-3 py-3">
+            {meaningfulSteps.map((s, i) => (
+              <div key={`${i}-${s.text.slice(0, 24)}`} className="relative border-l border-dashed border-neutral-300 pl-3">
+                <p className="whitespace-pre-wrap font-mono text-[12px] leading-relaxed text-neutral-700">{s.text}</p>
               </div>
             ))}
           </div>
         </details>
+      )}
+      {showBody && (
+        <div className="rounded-2xl rounded-tl-md border border-neutral-200 bg-white px-3.5 py-3 shadow-sm">
+          <FormattedMessage text={message.body} className="text-neutral-800" />
+        </div>
       )}
       {activity?.version && (
         <span className="inline-flex rounded-full bg-neutral-100 px-2.5 py-1 text-[11px] font-semibold text-neutral-600">

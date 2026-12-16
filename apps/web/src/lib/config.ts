@@ -18,10 +18,16 @@ function findRoot() {
 }
 
 export const config = {
+  /** Optional — logged-in `agent` CLI is enough; key not required. */
   cursorApiKey: process.env.CURSOR_API_KEY || "",
   hfToken: process.env.HF_TOKEN || "",
   hfImageModel: process.env.HF_IMAGE_MODEL || "black-forest-labs/FLUX.1-schnell",
-  mockCursor: process.env.RELAY_MOCK_CURSOR === "1" || !process.env.CURSOR_API_KEY,
+  /** Formal narrative default: higgsfield. huggingface is labeled fallback only. */
+  assetProvider: (process.env.RELAY_ASSET_PROVIDER || "higgsfield").toLowerCase() as
+    | "higgsfield"
+    | "huggingface",
+  /** Only when explicitly mocked — real path uses local logged-in `agent` CLI. */
+  mockCursor: process.env.RELAY_MOCK_CURSOR === "1",
   mockHf: process.env.RELAY_MOCK_HF === "1" || !process.env.HF_TOKEN,
   heartbeatTimeoutMs: num("HEARTBEAT_TIMEOUT_MS", 90_000),
   hardTimeoutMs: num("HARD_TIMEOUT_MS", 900_000),
@@ -37,5 +43,8 @@ export const config = {
   },
   dbPath() {
     return path.join(this.dataDir, "relay.db");
+  },
+  readinessPath() {
+    return path.join(this.dataDir, "asset-pipeline-readiness.json");
   },
 };

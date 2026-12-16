@@ -16,5 +16,8 @@ export function ensureVisitorId(req: Request): { visitorId: string; isNew: boole
 }
 
 export function visitorCookieHeader(visitorId: string): string {
-  return `${VISITOR_COOKIE}=${visitorId}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000`;
+  const secure = process.env.NODE_ENV === "production" || process.env.RELAY_SECURE_COOKIES === "1";
+  return `${VISITOR_COOKIE}=${visitorId}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000${
+    secure ? "; Secure" : ""
+  }`;
 }

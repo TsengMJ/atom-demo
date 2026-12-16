@@ -63,13 +63,22 @@ export async function executeCursorCliAttempt(
   return new Promise((resolve) => {
     let settled = false;
     let lastBeat = Date.now();
+    // Inherit host env so a logged-in `agent` CLI session works without CURSOR_API_KEY.
+    const childEnv: NodeJS.ProcessEnv = { ...process.env };
+
+    const redact = (line: string) =>
+      line
+        .replace(/(Bearer\s+)[A-Za-z0-9._\-]+/gi, "$1***")
+        .replace(/((?:CURSOR_API_KEY|HF_TOKEN|API[_-]?KEY|TOKEN|SECRET)\s*[=:]\s*)\S+/gi, "$1***")
+        .replace(/\/Users\/[^\s/]+/g, "/Users/***");
+
     const child = spawn(
       "agent",
       ["-p", "--force", "--trust", "--output-format", "stream-json", input.prompt],
       {
         cwd: input.workspacePath,
-        env: { ...process.env },
-        stdio: ["ignore", "pipe", "pipe"],
+        env: childEnv,
+        stdio: ["ignore", "pipe", "pipe"] as const,
       }
     );
 
@@ -93,16 +102,21 @@ export async function executeCursorCliAttempt(
       onEvent({ type: "heartbeat", at: new Date().toISOString(), source });
     };
 
-    child.stdout?.on("data", (buf: Buffer) => {
-      const line = buf.toString();
+    let stdoutBuf = "";
+    const emitChunk = (chunk: string) => {
+      const redacted = redact(chunk);
       beat("stdout");
-      onEvent({ type: "log", line: line.slice(0, 500) });
-    });
-    child.stderr?.on("data", (buf: Buffer) => {
-      const line = buf.toString();
-      beat("stdout");
-      onEvent({ type: "log", line: line.slice(0, 500) });
-    });
+      // Prefer line-oriented emit so stream-json rows become real steps upstream
+      stdoutBuf += redacted;
+      const parts = stdoutBuf.split(/\r?\n/);
+      stdoutBuf = parts.pop() || "";
+      for (const line of parts) {
+        const t = line.trim();
+        if (t) onEvent({ type: "log", line: t.slice(0, 800) });
+      }
+    };
+    child.stdout?.on("data", (buf: Buffer) => emitChunk(buf.toString()));
+    child.stderr?.on("data", (buf: Buffer) => emitChunk(buf.toString()));
 
     const watch = setInterval(() => {
       if (signal.aborted) {
@@ -141,9 +155,12 @@ export async function executeCursorCliAttempt(
 
     child.on("close", (code) => {
       if (settled) return;
+      const tail = stdoutBuf.trim();
+      if (tail) onEvent({ type: "log", line: redact(tail).slice(0, 800) });
+      stdoutBuf = "";
       if (code === 0) finish({ ok: true });
       else {
-        const msg = `Cursor CLI exited with code ${code}`;
+        const msg = `agent exited with code ${code}`;
         const c = classifyMessage(msg);
         finish({ ok: false, ...c, message: msg });
       }

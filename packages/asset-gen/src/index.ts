@@ -22,7 +22,7 @@ const TINY_PNG = Buffer.from(
 export async function generateImage(input: GenerateAssetInput): Promise<GenerateAssetResult> {
   const model = input.model || process.env.HF_IMAGE_MODEL || "black-forest-labs/FLUX.1-schnell";
   const token = input.token ?? process.env.HF_TOKEN;
-  const mock = input.mock ?? process.env.RELAY_MOCK_HF === "1" || !token;
+  const mock = input.mock ?? (process.env.RELAY_MOCK_HF === "1" || !token);
 
   await fs.mkdir(path.dirname(input.outPath), { recursive: true });
 

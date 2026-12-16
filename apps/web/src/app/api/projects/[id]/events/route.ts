@@ -1,9 +1,13 @@
 import { subscribe } from "@/lib/sse";
+import { assertProjectAccess, accessDenied } from "@/lib/access";
 
 export const runtime = "nodejs";
 
-export async function GET(_: Request, ctx: { params: Promise<{ id: string }> }) {
+export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }) {
   const { id } = await ctx.params;
+  const access = assertProjectAccess(req, id);
+  if (!access.ok) return accessDenied(access);
+
   const stream = new ReadableStream({
     start(controller) {
       const enc = new TextEncoder();

@@ -6,8 +6,14 @@
   "exports": {
     ".": "./src/index.ts"
   },
+  "scripts": {
+    "test": "vitest run"
+  },
   "dependencies": {
     "@relay/cursor-runner": "workspace:*",
     "@relay/asset-gen": "workspace:*"
+  },
+  "devDependencies": {
+    "vitest": "^3.2.7"
   }
 }
