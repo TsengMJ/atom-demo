@@ -1,0 +1,707 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Relay — UX Prototype v4</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg: #f5f5f5;
+      --panel: #fff;
+      --ink: #111;
+      --ink-2: #333;
+      --muted: #737373;
+      --line: #e8e8e8;
+      --line-2: #f0f0f0;
+      --blue: #3b82f6;
+      --blue-soft: #eff6ff;
+      --ok: #16a34a;
+      --radius: 14px;
+      --shadow: 0 1px 2px rgba(0,0,0,.04), 0 8px 24px rgba(0,0,0,.04);
+      --font: Inter, ui-sans-serif, system-ui, sans-serif;
+      --mono: "IBM Plex Mono", ui-monospace, monospace;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; font-family: var(--font); color: var(--ink); background: var(--bg); }
+    button, input, textarea { font: inherit; }
+    button { cursor: pointer; }
+
+    .proto {
+      display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+      padding: 8px 12px; background: #111; color: #eee; font-size: 12px;
+    }
+    .proto button {
+      border: 1px solid #333; background: transparent; color: inherit;
+      border-radius: 999px; padding: 4px 10px;
+    }
+    .proto button.on, .proto button:hover { background: #fff; color: #111; border-color: #fff; }
+    .proto .hint { margin-left: auto; opacity: .5; }
+
+    .screen { display: none; height: calc(100vh - 38px); }
+    .screen.on { display: block; }
+
+    .btn {
+      border: 1px solid var(--line); background: #fff; border-radius: 10px;
+      padding: 8px 12px; font-weight: 600; color: var(--ink);
+    }
+    .btn:hover { background: #fafafa; }
+    .btn-dark { background: #111; color: #fff; border-color: #111; }
+    .btn-dark:hover { background: #222; }
+    .spacer { flex: 1; }
+
+    /* Dash — entry (no invite) */
+    .dash { max-width: 960px; margin: 0 auto; padding: 40px 20px; }
+    .dash h1 { font-size: 28px; font-weight: 700; margin: 0 0 6px; letter-spacing: -.02em; }
+    .dash > p { margin: 0 0 24px; color: var(--muted); font-size: 14px; }
+    .dash-head { display: flex; justify-content: space-between; align-items: end; gap: 12px; margin-bottom: 8px; }
+    .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 12px; }
+    .tile {
+      text-align: left; background: #fff; border: 1px solid var(--line);
+      border-radius: 16px; padding: 16px; box-shadow: var(--shadow);
+    }
+    .tile:hover { border-color: #d4d4d4; }
+    .pill {
+      display: inline-flex; font-size: 11px; font-weight: 600;
+      padding: 3px 8px; border-radius: 999px; background: #f0f0f0; color: var(--muted);
+    }
+    .pill.ok { background: #f0fdf4; color: #15803d; }
+    .pill.warn { background: #fffbeb; color: #b45309; }
+    .tile h3 { margin: 12px 0 4px; font-size: 16px; font-weight: 650; }
+    .tile p { margin: 0; font-size: 12.5px; color: var(--muted); }
+    .tile.new {
+      border-style: dashed; box-shadow: none; min-height: 120px;
+      display: grid; place-items: center; color: var(--muted); font-weight: 600; font-size: 14px;
+    }
+
+    /* Workspace */
+    .ws { height: 100%; display: grid; grid-template-rows: 52px 1fr; }
+    .topbar {
+      display: flex; align-items: center; gap: 10px; padding: 0 14px;
+      background: #fff; border-bottom: 1px solid var(--line);
+    }
+    .logo {
+      width: 28px; height: 28px; border-radius: 8px; background: #111; color: #fff;
+      display: grid; place-items: center; font-size: 12px; font-weight: 700;
+    }
+    .brand { font-weight: 700; font-size: 15px; letter-spacing: -.02em; }
+    .proj {
+      display: inline-flex; align-items: center; gap: 4px;
+      padding: 5px 8px; border-radius: 8px; font-weight: 600; font-size: 13px; color: var(--ink-2);
+      max-width: 200px; border: 1px solid transparent;
+    }
+    .proj:hover { background: #fafafa; border-color: var(--line); }
+    .status {
+      display: inline-flex; align-items: center; gap: 7px;
+      font-size: 12px; font-weight: 600; color: var(--ok); background: #f0fdf4;
+      padding: 5px 10px; border-radius: 999px;
+    }
+    .status i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; display: block; }
+    .status.busy { color: var(--blue); background: var(--blue-soft); }
+    .icon {
+      width: 32px; height: 32px; border-radius: 8px; border: 1px solid var(--line);
+      background: #fff; display: grid; place-items: center; color: #555;
+    }
+
+    .body { display: grid; grid-template-columns: 360px 1fr; min-height: 0; height: 100%; }
+    @media (max-width: 960px) {
+      .body { grid-template-columns: 1fr; grid-template-rows: 48% 52%; }
+    }
+
+    /* Chat */
+    .chat {
+      display: grid; grid-template-rows: 1fr auto auto;
+      background: #fafafa; border-right: 1px solid var(--line); min-height: 0;
+    }
+    .feed { overflow: auto; padding: 16px 14px; display: flex; flex-direction: column; gap: 18px; }
+    .user {
+      align-self: flex-end; max-width: 90%; background: #111; color: #fff;
+      border-radius: 16px 16px 4px 16px; padding: 11px 13px; font-size: 13.5px; line-height: 1.5;
+    }
+    .agent { display: grid; gap: 8px; }
+    .who {
+      display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted);
+    }
+    .av {
+      width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center;
+      color: #fff; font-size: 11px; font-weight: 700; flex: 0 0 auto;
+    }
+    .av.mike { background: #6366f1; }
+    .av.alex { background: #0ea5e9; }
+    .who strong { color: var(--ink); font-size: 13px; }
+    .who .role { color: var(--muted); }
+
+    .activity {
+      background: #fff; border: 1px solid var(--line); border-radius: 14px; overflow: hidden;
+    }
+    .activity > summary {
+      list-style: none; cursor: pointer; display: flex; align-items: center; gap: 10px;
+      padding: 11px 12px; font-size: 13px; font-weight: 600;
+    }
+    .activity > summary::-webkit-details-marker { display: none; }
+    .check {
+      width: 18px; height: 18px; border-radius: 50%; background: #f0fdf4; color: var(--ok);
+      display: grid; place-items: center;
+    }
+    .check svg { width: 11px; height: 11px; }
+    .timeline { position: relative; padding: 2px 12px 14px 26px; }
+    .timeline::before {
+      content: ""; position: absolute; left: 18px; top: 2px; bottom: 14px;
+      border-left: 1.5px dashed #d4d4d4;
+    }
+    .step { position: relative; padding: 0 0 14px; }
+    .step:last-child { padding-bottom: 0; }
+    .step::before {
+      content: ""; position: absolute; left: -13px; top: 6px;
+      width: 7px; height: 7px; border-radius: 50%; background: #a3a3a3; box-shadow: 0 0 0 3px #fff;
+    }
+    .step p { margin: 0 0 8px; font-size: 13px; line-height: 1.55; color: var(--ink-2); }
+    .card {
+      display: flex; align-items: center; gap: 10px;
+      border: 1px solid var(--line); border-radius: 11px; padding: 9px 11px;
+      background: #fff; font-size: 12.5px; font-weight: 500;
+    }
+    .card .ico {
+      width: 26px; height: 26px; border-radius: 7px; background: #f5f5f5;
+      display: grid; place-items: center; color: #444;
+    }
+    .card .ico svg { width: 13px; height: 13px; }
+    .card .lab { flex: 1; }
+    .card .more { border: 0; background: 0; color: var(--muted); font-size: 12px; font-weight: 600; }
+
+    .summary {
+      background: #fff; border: 1px solid var(--line); border-radius: 14px; padding: 12px 14px;
+    }
+    .summary h4 { margin: 0 0 4px; font-size: 13px; }
+    .summary p { margin: 0; font-size: 13px; color: var(--ink-2); line-height: 1.5; }
+    .ver {
+      display: inline-flex; margin-top: 10px; padding: 5px 9px; border-radius: 999px;
+      background: #f5f5f5; color: #444; font-size: 11.5px; font-weight: 600;
+    }
+
+    .suggest { display: flex; flex-wrap: wrap; gap: 7px; padding: 0 14px 10px; }
+    .suggest button {
+      border: 1px solid var(--line); background: #fff; border-radius: 999px;
+      padding: 7px 11px; font-size: 12px; color: var(--ink-2);
+    }
+    .suggest button:hover { background: #fafafa; }
+
+    .composer-wrap { padding: 8px 12px 14px; }
+    .composer {
+      display: grid; grid-template-columns: auto 1fr auto; gap: 8px; align-items: end;
+      background: #fff; border: 1px solid var(--line); border-radius: 20px; padding: 7px; box-shadow: var(--shadow);
+    }
+    .composer textarea {
+      border: 0; outline: 0; resize: none; min-height: 40px; max-height: 110px;
+      padding: 9px 2px; font-size: 13.5px; background: transparent;
+    }
+    .round {
+      width: 34px; height: 34px; border-radius: 50%; border: 0; display: grid; place-items: center;
+    }
+    .plus { background: #f5f5f5; color: #444; }
+    .send { background: #111; color: #fff; }
+
+    /* Main */
+    .main { display: grid; grid-template-rows: 48px 1fr; min-height: 0; background: #ececec; }
+    .main-bar {
+      display: flex; align-items: center; gap: 4px; padding: 0 10px;
+      background: #fff; border-bottom: 1px solid var(--line);
+    }
+    .tab {
+      width: 38px; height: 34px; border: 0; border-radius: 10px; background: transparent;
+      color: #888; display: grid; place-items: center;
+    }
+    .tab svg { width: 17px; height: 17px; }
+    .tab.on { background: #f0f0f0; color: #111; }
+    .main-tools { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+    .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 999px; overflow: hidden; background: #fff; }
+    .seg button { border: 0; background: 0; padding: 5px 11px; font-size: 12px; font-weight: 600; color: var(--muted); }
+    .seg button.on { background: #111; color: #fff; }
+
+    .panel { display: none; height: 100%; min-height: 0; }
+    .panel.on { display: grid; }
+
+    .panel-preview { padding: 12px; }
+    .frame {
+      height: 100%; width: 100%; margin: 0 auto; background: #fff; border: 1px solid #e0e0e0;
+      border-radius: 16px; overflow: hidden; box-shadow: var(--shadow);
+      display: grid; grid-template-rows: auto 1fr auto; transition: width .2s ease;
+    }
+    .frame.mobile { width: min(390px, 100%); }
+    .frame.flash { outline: 2px solid var(--blue); outline-offset: 2px; }
+    .app-h { padding: 14px 16px; border-bottom: 1px solid var(--line-2); display: flex; justify-content: space-between; align-items: center; }
+    .app-h h2 { margin: 0; font-size: 17px; font-weight: 700; }
+    .app-h span { font-size: 11px; color: var(--muted); }
+    .app-b { padding: 6px; overflow: auto; }
+    .todo {
+      display: flex; gap: 10px; align-items: center; margin: 0 6px; padding: 12px 10px;
+      border-radius: 12px; font-size: 13.5px;
+    }
+    .todo:hover { background: #fafafa; }
+    .todo.done span { color: var(--muted); text-decoration: line-through; }
+    .app-f { display: flex; gap: 8px; padding: 10px; border-top: 1px solid var(--line-2); background: #fafafa; }
+    .app-f input { flex: 1; border: 1px solid var(--line); border-radius: 10px; padding: 10px 11px; outline: 0; }
+    .app-f input:focus { border-color: #c4c4c4; }
+
+    .panel-code { grid-template-columns: 230px 1fr; background: #fff; }
+    .files { border-right: 1px solid var(--line); background: #fafafa; display: grid; grid-template-rows: auto 1fr auto; min-height: 0; }
+    .files .search { margin: 10px; border: 1px solid var(--line); border-radius: 9px; padding: 8px 10px; background: #fff; }
+    .tree { overflow: auto; padding: 0 8px 10px; font-size: 12.5px; }
+    .tree details { margin-left: 4px; }
+    .tree summary { list-style: none; cursor: pointer; padding: 4px 6px; border-radius: 6px; font-weight: 500; }
+    .tree summary::-webkit-details-marker { display: none; }
+    .tree summary::before { content: "▸ "; color: #999; }
+    .tree details[open] > summary::before { content: "▾ "; }
+    .tree .file {
+      display: block; width: 100%; text-align: left; border: 0; background: 0;
+      padding: 5px 6px 5px 18px; border-radius: 6px; color: var(--ink-2);
+    }
+    .tree .file.on, .tree .file:hover { background: #f0f0f0; }
+    .export { margin: 10px; border: 1px solid var(--line); background: #fff; border-radius: 10px; padding: 10px; font-weight: 600; font-size: 13px; }
+    .editor { display: grid; grid-template-rows: 40px 1fr auto; min-height: 0; }
+    .ed-h { display: flex; align-items: center; padding: 0 12px; border-bottom: 1px solid var(--line); font-size: 12.5px; }
+    .ed-h .fname { font-family: var(--mono); font-weight: 500; }
+    .code {
+      margin: 0; padding: 16px; overflow: auto; font-family: var(--mono); font-size: 12px;
+      line-height: 1.6; white-space: pre; outline: 0;
+    }
+    .code .k { color: #2563eb; } .code .t { color: #15803d; } .code .c { color: #a3a3a3; }
+    .ed-f {
+      display: flex; justify-content: space-between; align-items: center;
+      padding: 8px 12px; border-top: 1px solid var(--line); background: #fafafa; font-size: 12px; color: var(--muted);
+    }
+
+    .panel-assets { grid-template-rows: auto auto 1fr; background: #fff; }
+    .assets-bar { padding: 10px 12px; border-bottom: 1px solid var(--line); display: flex; }
+    .assets-bar input {
+      flex: 1; max-width: 380px; margin: 0 auto; border: 1px solid var(--line);
+      border-radius: 999px; padding: 9px 12px; background: #fafafa;
+    }
+    .filters { display: flex; gap: 4px; padding: 8px 12px; border-bottom: 1px solid var(--line); }
+    .filters button {
+      border: 0; background: 0; padding: 6px 11px; border-radius: 999px;
+      font-size: 12.5px; font-weight: 600; color: var(--muted);
+    }
+    .filters button.on { background: #f0f0f0; color: #111; }
+    .asset-grid {
+      overflow: auto; padding: 14px; display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 12px; align-content: start;
+    }
+    .asset { border: 1px solid var(--line); border-radius: 14px; overflow: hidden; background: #fff; }
+    .thumb {
+      aspect-ratio: 16/10; display: grid; place-items: center; position: relative;
+      background: #f0f0f0; color: #666; font-size: 11px; font-weight: 700;
+    }
+    .thumb.img { background: linear-gradient(135deg, #e5e5e5, #d4d4d4); }
+    .thumb .badge {
+      position: absolute; left: 8px; top: 8px; background: rgba(0,0,0,.7); color: #fff;
+      font-size: 9px; padding: 2px 6px; border-radius: 999px;
+    }
+    .asset .meta { padding: 10px 12px 12px; }
+    .asset .name { margin: 0 0 3px; font-size: 12.5px; font-weight: 600; word-break: break-all; }
+    .asset .from { margin: 0; font-size: 11px; color: var(--muted); }
+    .empty { grid-column: 1/-1; text-align: center; color: var(--muted); padding: 48px 16px; font-size: 13px; }
+
+    .overlay {
+      position: fixed; inset: 0; background: rgba(0,0,0,.35);
+      display: none; place-items: center; padding: 20px; z-index: 40;
+    }
+    .overlay.show { display: grid; }
+    .modal {
+      width: min(480px, 100%); background: #fff; border-radius: 16px; padding: 20px; box-shadow: var(--shadow);
+    }
+    .modal h2 { margin: 0 0 6px; font-size: 20px; }
+    .modal > p { margin: 0 0 12px; color: var(--muted); font-size: 13.5px; }
+    .spec {
+      background: #fafafa; border: 1px solid var(--line); border-radius: 12px;
+      padding: 12px; font-size: 13px; line-height: 1.5; margin-bottom: 14px;
+    }
+    .modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
+  </style>
+</head>
+<body>
+  <div class="proto">
+    <strong>Relay UX v4</strong>
+    <button type="button" data-go="dash" class="on">Projects</button>
+    <button type="button" data-go="app">Workspace</button>
+    <button type="button" id="open-modal">Confirm gate</button>
+    <span class="hint">No invite · multi-role · gray minimal · Share only</span>
+  </div>
+
+  <section class="screen on" id="screen-dash">
+    <div class="dash">
+      <div class="dash-head">
+        <div>
+          <h1>Projects</h1>
+          <p>No invite gate. New project → workspace; first message = idea.</p>
+        </div>
+        <button class="btn btn-dark" type="button" data-go="app">New project</button>
+      </div>
+      <div class="tiles">
+        <button class="tile" type="button" data-go="app">
+          <span class="pill ok">Ready</span>
+          <h3>團隊待辦板</h3>
+          <p>Generate · iterate · Preview</p>
+        </button>
+        <button class="tile" type="button" data-go="app">
+          <span class="pill warn">Awaiting confirm</span>
+          <h3>活動報名頁</h3>
+          <p>Stopped at scope gate</p>
+        </button>
+        <button class="tile new" type="button" data-go="app">＋ Start with one sentence</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="screen" id="screen-app">
+    <div class="ws">
+      <header class="topbar">
+        <button class="icon" type="button" data-go="dash" title="Back">←</button>
+        <div class="logo">R</div>
+        <div class="brand">Relay</div>
+        <button class="proj" type="button">團隊待辦板 ▾</button>
+        <span class="status" id="status"><i></i> Preview ready</span>
+        <div class="spacer"></div>
+        <button class="btn" type="button" id="share-btn">Share</button>
+      </header>
+
+      <div class="body">
+        <aside class="chat">
+          <div class="feed" id="feed">
+            <div class="user">做一個簡單的團隊待辦板：可新增、勾選完成，資料要留下來。介面乾淨一點。</div>
+
+            <div class="agent">
+              <div class="who">
+                <span class="av mike">M</span>
+                <strong>Mike</strong>
+                <span class="role">| Team Leader</span>
+                <span style="margin-left:auto">剛剛</span>
+              </div>
+              <details class="activity" open>
+                <summary>
+                  <span class="check"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><path d="M5 13l4 4L19 7"/></svg></span>
+                  <span style="flex:1">Processed 6 steps</span>
+                  <span style="color:#999">▾</span>
+                </summary>
+                <div class="timeline">
+                  <div class="step">
+                    <p>收到構想。我先釐清最小可行範圍：新增／完成切換／持久化；不做登入與即時協作。</p>
+                    <div class="card">
+                      <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg></span>
+                      <span class="lab">Wrote artifact scope.md</span>
+                      <button class="more" type="button">Show 1 more ▾</button>
+                    </div>
+                  </div>
+                  <div class="step">
+                    <p>範圍已就緒。進入實現前請你確認（本 Demo 唯一門檻）。確認後我會把任務交給 Alex。</p>
+                  </div>
+                </div>
+              </details>
+            </div>
+
+            <div class="agent">
+              <div class="who">
+                <span class="av alex">A</span>
+                <strong>Alex</strong>
+                <span class="role">| Engineer</span>
+                <span style="margin-left:auto">剛剛</span>
+              </div>
+              <details class="activity" open>
+                <summary>
+                  <span class="check"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><path d="M5 13l4 4L19 7"/></svg></span>
+                  <span style="flex:1">Processed 12 steps</span>
+                  <span style="color:#999">▾</span>
+                </summary>
+                <div class="timeline">
+                  <div class="step">
+                    <p>開始實作前端與本地持久化，並檢查預覽互動是否正常。</p>
+                    <div class="card">
+                      <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg></span>
+                      <span class="lab">Run command in Terminal</span>
+                      <button class="more" type="button">Show 3 more ▾</button>
+                    </div>
+                  </div>
+                  <div class="step">
+                    <p>讀取生成結果並整理檔案結構，方便你在 Code 面板檢視與輕量修改。</p>
+                    <div class="card">
+                      <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg></span>
+                      <span class="lab">Read file store.ts</span>
+                      <button class="more" type="button">Show 2 more ▾</button>
+                    </div>
+                  </div>
+                </div>
+              </details>
+              <div class="summary">
+                <h4>Done</h4>
+                <p>待辦板可互動。右側切換 Preview／Code／Assets；改 Code 並 Save 會自動刷新 Preview。</p>
+                <span class="ver">Version 1 · 團隊待辦板 MVP</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="suggest">
+            <button type="button">加上到期日</button>
+            <button type="button">匯出 JSON</button>
+            <button type="button">優化 Mobile 預覽</button>
+          </div>
+
+          <div class="composer-wrap">
+            <div class="composer">
+              <button class="round plus" type="button">＋</button>
+              <textarea placeholder="Ask the team to bring your idea to life" rows="1"></textarea>
+              <button class="round send" type="button">↑</button>
+            </div>
+          </div>
+        </aside>
+
+        <section class="main">
+          <div class="main-bar">
+            <button class="tab on" type="button" data-panel="preview" title="Preview">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+            <button class="tab" type="button" data-panel="code" title="Code">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m8 6-6 6 6 6M16 6l6 6-6 6"/></svg>
+            </button>
+            <button class="tab" type="button" data-panel="assets" title="Assets">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+            </button>
+            <div class="main-tools" id="tools-preview">
+              <div class="seg">
+                <button type="button" class="on" data-device="web">Web</button>
+                <button type="button" data-device="mobile">Mobile</button>
+              </div>
+              <button class="btn" type="button" style="padding:5px 9px;font-size:12px" id="reload-preview">Reload</button>
+            </div>
+            <div class="main-tools" id="tools-code" hidden>
+              <button class="btn btn-dark" type="button" style="padding:5px 9px;font-size:12px" id="save-code">Save</button>
+            </div>
+            <div class="main-tools" id="tools-assets" hidden>
+              <span style="font-size:12px;color:var(--muted)">Browse only · upload later</span>
+            </div>
+          </div>
+
+          <div class="panel panel-preview on" id="panel-preview">
+            <div class="frame" id="preview-frame">
+              <div class="app-h"><h2>團隊待辦</h2><span id="preview-stamp">Local · persisted</span></div>
+              <div class="app-b" id="todo-list">
+                <label class="todo done"><input type="checkbox" checked /><span>寫筆試說明</span></label>
+                <label class="todo"><input type="checkbox" /><span>部署到 Mac Mini</span></label>
+                <label class="todo"><input type="checkbox" /><span>準備評審連結</span></label>
+              </div>
+              <div class="app-f">
+                <input id="todo-input" placeholder="新增一筆…" />
+                <button class="btn btn-dark" type="button" id="todo-add">Add</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel panel-code" id="panel-code">
+            <div class="files">
+              <input class="search" placeholder="Search files" />
+              <div class="tree">
+                <details open>
+                  <summary>app</summary>
+                  <details open>
+                    <summary>frontend/src</summary>
+                    <button class="file on" type="button" data-file="store.ts">store.ts</button>
+                    <button class="file" type="button" data-file="app.tsx">app.tsx</button>
+                  </details>
+                  <details>
+                    <summary>backend</summary>
+                    <button class="file" type="button" data-file="server.ts">server.ts</button>
+                  </details>
+                </details>
+              </div>
+              <button class="export" type="button">Export Project</button>
+            </div>
+            <div class="editor">
+              <div class="ed-h"><span class="fname" id="code-fname">store.ts</span><div class="spacer"></div><span style="color:var(--muted)">Edit · Save auto-refreshes Preview</span></div>
+              <pre class="code" id="code-view" contenteditable="true" spellcheck="false"></pre>
+              <div class="ed-f">
+                <span id="save-hint">Ready</span>
+                <button class="btn btn-dark" type="button" id="save-code-2" style="padding:5px 9px;font-size:12px">Save to project</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel panel-assets" id="panel-assets">
+            <div class="assets-bar"><input placeholder="Search assets" /></div>
+            <div class="filters">
+              <button type="button" class="on" data-filter="all">All</button>
+              <button type="button" data-filter="image">Images</button>
+              <button type="button" data-filter="video">Video</button>
+              <button type="button" data-filter="audio">Audio</button>
+            </div>
+            <div class="asset-grid" id="asset-grid"></div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </section>
+
+  <div class="overlay" id="overlay">
+    <div class="modal">
+      <h2>Confirm scope</h2>
+      <p>唯一人工門檻。確認後 Mike 會把任務交給 Alex（Cursor）自動實現。</p>
+      <div class="spec">
+        <strong>Build</strong>：待辦新增／勾選、持久化<br />
+        <strong>Skip</strong>：登入、即時協作
+      </div>
+      <div class="modal-actions">
+        <button class="btn" type="button" id="modal-cancel">Revise</button>
+        <button class="btn btn-dark" type="button" id="modal-ok">Confirm & build</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const files = {
+      "store.ts": `<span class="c">// Persistent todo store</span>
+<span class="k">export type</span> <span class="t">Todo</span> = { id: <span class="t">string</span>; title: <span class="t">string</span>; done: <span class="t">boolean</span> };
+
+<span class="k">export function</span> loadTodos(): <span class="t">Todo</span>[] {
+  <span class="k">const</span> raw = localStorage.getItem(<span class="t">"relay.todos"</span>);
+  <span class="k">return</span> raw ? JSON.parse(raw) : [];
+}`,
+      "app.tsx": `<span class="k">export function</span> <span class="t">App</span>() {
+  <span class="k">return</span> &lt;main&gt;&lt;h1&gt;團隊待辦&lt;/h1&gt;&lt;/main&gt;;
+}`,
+      "server.ts": `<span class="k">import</span> express <span class="k">from</span> <span class="t">"express"</span>;
+<span class="k">const</span> app = express();
+app.listen(3000);`
+    };
+    const assets = [
+      { name: "hero-board.png", type: "image" },
+      { name: "empty-state.png", type: "image" },
+      { name: "demo.mp4", type: "video" },
+      { name: "chime.mp3", type: "audio" }
+    ];
+
+    const screens = {
+      dash: document.getElementById("screen-dash"),
+      app: document.getElementById("screen-app")
+    };
+    function go(name) {
+      Object.entries(screens).forEach(([k, el]) => el.classList.toggle("on", k === name));
+      document.querySelectorAll(".proto [data-go]").forEach((b) => b.classList.toggle("on", b.dataset.go === name));
+    }
+    document.querySelectorAll("[data-go]").forEach((b) => b.addEventListener("click", () => go(b.dataset.go)));
+
+    const panels = {
+      preview: document.getElementById("panel-preview"),
+      code: document.getElementById("panel-code"),
+      assets: document.getElementById("panel-assets")
+    };
+    const tools = {
+      preview: document.getElementById("tools-preview"),
+      code: document.getElementById("tools-code"),
+      assets: document.getElementById("tools-assets")
+    };
+    function showPanel(name) {
+      Object.entries(panels).forEach(([k, el]) => el.classList.toggle("on", k === name));
+      Object.entries(tools).forEach(([k, el]) => { el.hidden = k !== name; });
+      document.querySelectorAll(".main-bar .tab").forEach((t) => t.classList.toggle("on", t.dataset.panel === name));
+    }
+    document.querySelectorAll("[data-panel]").forEach((b) => b.addEventListener("click", () => showPanel(b.dataset.panel)));
+
+    document.querySelectorAll("[data-device]").forEach((b) => {
+      b.addEventListener("click", () => {
+        document.querySelectorAll("[data-device]").forEach((x) => x.classList.remove("on"));
+        b.classList.add("on");
+        document.getElementById("preview-frame").classList.toggle("mobile", b.dataset.device === "mobile");
+      });
+    });
+
+    function refreshPreview() {
+      const frame = document.getElementById("preview-frame");
+      const stamp = document.getElementById("preview-stamp");
+      frame.classList.add("flash");
+      stamp.textContent = "Refreshed · " + new Date().toLocaleTimeString();
+      setTimeout(() => frame.classList.remove("flash"), 500);
+      showPanel("preview");
+    }
+
+    document.getElementById("code-view").innerHTML = files["store.ts"];
+    document.querySelectorAll(".tree .file").forEach((b) => {
+      b.addEventListener("click", () => {
+        document.querySelectorAll(".tree .file").forEach((x) => x.classList.remove("on"));
+        b.classList.add("on");
+        document.getElementById("code-fname").textContent = b.dataset.file;
+        document.getElementById("code-view").innerHTML = files[b.dataset.file] || "";
+      });
+    });
+    function saveCode() {
+      document.getElementById("save-hint").textContent = "Saved · refreshing Preview…";
+      const st = document.getElementById("status");
+      st.className = "status busy";
+      st.innerHTML = "<i></i> Refreshing preview";
+      setTimeout(() => {
+        refreshPreview();
+        document.getElementById("save-hint").textContent = "Saved to project";
+        st.className = "status";
+        st.innerHTML = "<i></i> Preview ready";
+      }, 450);
+    }
+    document.getElementById("save-code").addEventListener("click", saveCode);
+    document.getElementById("save-code-2").addEventListener("click", saveCode);
+    document.getElementById("reload-preview").addEventListener("click", refreshPreview);
+
+    const grid = document.getElementById("asset-grid");
+    function renderAssets(filter) {
+      const list = assets.filter((a) => filter === "all" || a.type === filter);
+      if (!list.length) {
+        grid.innerHTML = `<div class="empty">No assets in this filter yet.</div>`;
+        return;
+      }
+      grid.innerHTML = list.map((a) => `
+        <article class="asset">
+          <div class="thumb ${a.type === "image" ? "img" : ""}">
+            <span class="badge">${a.type.toUpperCase()}</span>
+            ${a.type === "image" ? "" : a.type}
+          </div>
+          <div class="meta"><p class="name">${a.name}</p><p class="from">From this project</p></div>
+        </article>`).join("");
+    }
+    renderAssets("all");
+    document.querySelectorAll("[data-filter]").forEach((b) => {
+      b.addEventListener("click", () => {
+        document.querySelectorAll("[data-filter]").forEach((x) => x.classList.remove("on"));
+        b.classList.add("on");
+        renderAssets(b.dataset.filter);
+      });
+    });
+
+    document.getElementById("todo-add").addEventListener("click", () => {
+      const input = document.getElementById("todo-input");
+      const t = input.value.trim();
+      if (!t) return;
+      const row = document.createElement("label");
+      row.className = "todo";
+      row.innerHTML = `<input type="checkbox" /><span>${t.replace(/</g, "&lt;")}</span>`;
+      document.getElementById("todo-list").appendChild(row);
+      input.value = "";
+    });
+
+    document.getElementById("share-btn").addEventListener("click", () => {
+      alert("Share: 複製專案連結（原型示意）\nhttps://demo.example.com/p/todo-board");
+    });
+
+    const overlay = document.getElementById("overlay");
+    document.getElementById("open-modal").addEventListener("click", () => { go("app"); overlay.classList.add("show"); });
+    document.getElementById("modal-cancel").addEventListener("click", () => overlay.classList.remove("show"));
+    document.getElementById("modal-ok").addEventListener("click", () => {
+      overlay.classList.remove("show");
+      const st = document.getElementById("status");
+      st.className = "status busy";
+      st.innerHTML = "<i></i> Alex building…";
+      setTimeout(() => {
+        st.className = "status";
+        st.innerHTML = "<i></i> Preview ready";
+        showPanel("preview");
+      }, 800);
+    });
+  </script>
+</body>
+</html>

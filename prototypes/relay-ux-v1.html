@@ -1,0 +1,824 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Relay — UX Prototype v1</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&family=Syne:wght@600;700;800&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --ink: #0f1c1a;
+      --ink-soft: #243532;
+      --paper: #f3f6f4;
+      --paper-2: #e7eeea;
+      --line: #c9d6d0;
+      --teal: #0f8f78;
+      --teal-deep: #0a6b5a;
+      --teal-glow: #b8f0e0;
+      --warn: #b45309;
+      --danger: #b42318;
+      --ok: #157a4b;
+      --muted: #5f726c;
+      --radius: 14px;
+      --shadow: 0 18px 50px rgba(15, 28, 26, 0.12);
+      --font-display: "Syne", sans-serif;
+      --font-body: "DM Sans", sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      min-height: 100%;
+      font-family: var(--font-body);
+      color: var(--ink);
+      background:
+        radial-gradient(1200px 600px at 10% -10%, #d9f5ec 0%, transparent 55%),
+        radial-gradient(900px 500px at 100% 0%, #dce8ff 0%, transparent 45%),
+        linear-gradient(180deg, #f7faf8 0%, var(--paper) 40%, #eef3f0 100%);
+    }
+
+    body {
+      display: grid;
+      grid-template-rows: auto 1fr;
+      gap: 0;
+    }
+
+    .proto-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      padding: 10px 16px;
+      background: rgba(15, 28, 26, 0.92);
+      color: #f3f6f4;
+      font-size: 13px;
+    }
+    .proto-bar strong { font-family: var(--font-display); letter-spacing: 0.02em; }
+    .proto-bar button {
+      border: 1px solid rgba(255,255,255,0.2);
+      background: transparent;
+      color: inherit;
+      border-radius: 999px;
+      padding: 6px 12px;
+      cursor: pointer;
+      font: inherit;
+    }
+    .proto-bar button.active,
+    .proto-bar button:hover {
+      background: var(--teal);
+      border-color: var(--teal);
+    }
+    .proto-note { opacity: 0.7; margin-left: auto; }
+
+    .screen { display: none; min-height: calc(100vh - 48px); }
+    .screen.active { display: block; }
+
+    /* ——— Gate ——— */
+    .gate {
+      min-height: calc(100vh - 48px);
+      display: grid;
+      place-items: center;
+      padding: 32px 20px;
+      position: relative;
+      overflow: hidden;
+    }
+    .gate::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background-image:
+        linear-gradient(rgba(15,28,26,0.04) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(15,28,26,0.04) 1px, transparent 1px);
+      background-size: 48px 48px;
+      mask-image: radial-gradient(circle at 50% 40%, #000 20%, transparent 70%);
+      pointer-events: none;
+    }
+    .gate-panel {
+      width: min(440px, 100%);
+      position: relative;
+      z-index: 1;
+    }
+    .brand {
+      font-family: var(--font-display);
+      font-weight: 800;
+      font-size: clamp(42px, 8vw, 64px);
+      line-height: 0.95;
+      letter-spacing: -0.04em;
+      margin: 0 0 12px;
+    }
+    .brand span { color: var(--teal); }
+    .lede {
+      margin: 0 0 28px;
+      color: var(--muted);
+      font-size: 16px;
+      line-height: 1.5;
+      max-width: 34ch;
+    }
+    .field label {
+      display: block;
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--muted);
+      margin-bottom: 8px;
+    }
+    .field input, .field textarea {
+      width: 100%;
+      border: 1px solid var(--line);
+      background: rgba(255,255,255,0.75);
+      border-radius: 12px;
+      padding: 14px 16px;
+      font: inherit;
+      color: var(--ink);
+      outline: none;
+    }
+    .field input:focus, .field textarea:focus {
+      border-color: var(--teal);
+      box-shadow: 0 0 0 3px rgba(15, 143, 120, 0.15);
+    }
+    .btn {
+      border: 0;
+      border-radius: 12px;
+      padding: 12px 18px;
+      font: inherit;
+      font-weight: 600;
+      cursor: pointer;
+      transition: transform 0.15s ease, background 0.15s ease;
+    }
+    .btn:active { transform: translateY(1px); }
+    .btn-primary {
+      background: var(--ink);
+      color: #fff;
+    }
+    .btn-primary:hover { background: var(--teal-deep); }
+    .btn-secondary {
+      background: transparent;
+      border: 1px solid var(--line);
+      color: var(--ink);
+    }
+    .btn-ghost {
+      background: transparent;
+      color: var(--muted);
+    }
+    .gate-actions { display: flex; gap: 10px; margin-top: 16px; }
+    .hint { margin-top: 14px; font-size: 13px; color: var(--muted); }
+    .hint code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      background: var(--paper-2);
+      padding: 2px 6px;
+      border-radius: 6px;
+    }
+    .err { color: var(--danger); font-size: 13px; margin-top: 10px; display: none; }
+
+    /* ——— Dashboard ——— */
+    .dash {
+      max-width: 1080px;
+      margin: 0 auto;
+      padding: 28px 20px 48px;
+    }
+    .dash-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: end;
+      gap: 16px;
+      margin-bottom: 28px;
+    }
+    .dash-top h1 {
+      font-family: var(--font-display);
+      font-size: 36px;
+      margin: 0;
+      letter-spacing: -0.03em;
+    }
+    .dash-top p { margin: 6px 0 0; color: var(--muted); }
+    .project-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+      gap: 14px;
+    }
+    .project-tile {
+      text-align: left;
+      border: 1px solid var(--line);
+      background: rgba(255,255,255,0.7);
+      border-radius: var(--radius);
+      padding: 18px;
+      cursor: pointer;
+      box-shadow: var(--shadow);
+      transition: border-color 0.15s ease, transform 0.15s ease;
+    }
+    .project-tile:hover {
+      border-color: var(--teal);
+      transform: translateY(-2px);
+    }
+    .project-tile.new {
+      border-style: dashed;
+      box-shadow: none;
+      background: transparent;
+      color: var(--muted);
+      min-height: 148px;
+      display: grid;
+      place-items: center;
+      font-weight: 600;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--teal-glow);
+      color: var(--teal-deep);
+    }
+    .pill.warn { background: #ffedd5; color: var(--warn); }
+    .pill.idle { background: var(--paper-2); color: var(--muted); }
+    .tile-title {
+      font-family: var(--font-display);
+      font-size: 20px;
+      margin: 14px 0 6px;
+      letter-spacing: -0.02em;
+    }
+    .tile-meta { font-size: 13px; color: var(--muted); margin: 0; }
+
+    /* ——— Workspace ——— */
+    .workspace {
+      height: calc(100vh - 48px);
+      display: grid;
+      grid-template-rows: 52px 1fr;
+      background: #eef2f0;
+    }
+    .ws-nav {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 0 14px;
+      border-bottom: 1px solid var(--line);
+      background: rgba(255,255,255,0.85);
+      backdrop-filter: blur(8px);
+    }
+    .ws-nav .logo {
+      font-family: var(--font-display);
+      font-weight: 800;
+      font-size: 18px;
+    }
+    .ws-nav .sep { width: 1px; height: 18px; background: var(--line); }
+    .ws-nav .proj-name { font-weight: 600; }
+    .ws-nav .spacer { flex: 1; }
+    .ws-body {
+      display: grid;
+      grid-template-columns: 360px 1fr;
+      min-height: 0;
+    }
+    @media (max-width: 900px) {
+      .ws-body { grid-template-columns: 1fr; grid-template-rows: 45% 55%; }
+    }
+
+    .chat-pane {
+      display: grid;
+      grid-template-rows: auto 1fr auto;
+      border-right: 1px solid var(--line);
+      background: rgba(255,255,255,0.72);
+      min-height: 0;
+    }
+    .stage-rail {
+      display: flex;
+      gap: 6px;
+      padding: 12px;
+      overflow-x: auto;
+      border-bottom: 1px solid var(--line);
+    }
+    .stage {
+      flex: 0 0 auto;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 10px;
+      border-radius: 999px;
+      background: var(--paper-2);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+    }
+    .stage .dot {
+      width: 8px; height: 8px; border-radius: 50%;
+      background: #9aada6;
+    }
+    .stage.done { background: #d9f5ec; color: var(--teal-deep); }
+    .stage.done .dot { background: var(--teal); }
+    .stage.active { background: var(--ink); color: #fff; }
+    .stage.active .dot { background: #7dffd2; box-shadow: 0 0 0 3px rgba(125,255,210,0.25); }
+    .stage.blocked { background: #ffedd5; color: var(--warn); }
+    .stage.blocked .dot { background: var(--warn); }
+
+    .messages {
+      overflow: auto;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .msg {
+      max-width: 92%;
+      padding: 12px 14px;
+      border-radius: 14px;
+      font-size: 14px;
+      line-height: 1.45;
+    }
+    .msg.user {
+      align-self: flex-end;
+      background: var(--ink);
+      color: #fff;
+      border-bottom-right-radius: 4px;
+    }
+    .msg.system {
+      align-self: flex-start;
+      background: #fff;
+      border: 1px solid var(--line);
+      border-bottom-left-radius: 4px;
+    }
+    .msg .who {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      opacity: 0.65;
+      margin-bottom: 6px;
+    }
+    .activity {
+      border: 1px dashed var(--line);
+      border-radius: 12px;
+      padding: 10px 12px;
+      background: #fafcfb;
+      font-size: 13px;
+    }
+    .activity summary { cursor: pointer; font-weight: 600; }
+
+    .composer {
+      padding: 12px;
+      border-top: 1px solid var(--line);
+      display: grid;
+      gap: 8px;
+    }
+    .composer textarea {
+      resize: none;
+      min-height: 72px;
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      padding: 12px;
+      font: inherit;
+      background: #fff;
+    }
+    .composer-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .composer-row small { color: var(--muted); }
+
+    .preview-pane {
+      display: grid;
+      grid-template-rows: 44px 1fr;
+      min-height: 0;
+      background: #d9e3de;
+      padding: 12px;
+    }
+    .preview-toolbar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 0 4px 10px;
+      color: var(--ink-soft);
+      font-size: 13px;
+      font-weight: 600;
+    }
+    .preview-toolbar .spacer { flex: 1; }
+    .device-toggle {
+      display: inline-flex;
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      overflow: hidden;
+      background: rgba(255,255,255,0.7);
+    }
+    .device-toggle button {
+      border: 0;
+      background: transparent;
+      padding: 6px 12px;
+      font: inherit;
+      font-size: 12px;
+      cursor: pointer;
+      color: var(--muted);
+    }
+    .device-toggle button.on {
+      background: var(--ink);
+      color: #fff;
+    }
+    .preview-frame {
+      border-radius: 16px;
+      overflow: hidden;
+      border: 1px solid rgba(15,28,26,0.12);
+      background: #fff;
+      box-shadow: var(--shadow);
+      min-height: 0;
+      display: grid;
+      place-items: stretch;
+      margin: 0 auto;
+      width: 100%;
+      transition: width 0.2s ease;
+    }
+    .preview-frame.phone { width: min(390px, 100%); }
+    .preview-empty {
+      display: grid;
+      place-items: center;
+      text-align: center;
+      padding: 40px 24px;
+      color: var(--muted);
+      background:
+        radial-gradient(circle at 50% 30%, #e8fff7, transparent 55%),
+        #fff;
+    }
+    .preview-empty h3 {
+      font-family: var(--font-display);
+      font-size: 24px;
+      margin: 0 0 8px;
+      color: var(--ink);
+    }
+    .mini-app {
+      height: 100%;
+      display: grid;
+      grid-template-rows: auto 1fr auto;
+      font-size: 14px;
+    }
+    .mini-app header {
+      padding: 16px 18px;
+      border-bottom: 1px solid #ececec;
+      font-family: var(--font-display);
+      font-weight: 700;
+      font-size: 18px;
+    }
+    .mini-app main { padding: 16px 18px; overflow: auto; }
+    .todo-item {
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      padding: 10px 0;
+      border-bottom: 1px solid #f0f0f0;
+    }
+    .mini-app footer {
+      padding: 12px;
+      border-top: 1px solid #ececec;
+      display: flex;
+      gap: 8px;
+    }
+    .mini-app footer input {
+      flex: 1;
+      border: 1px solid #ddd;
+      border-radius: 10px;
+      padding: 10px 12px;
+      font: inherit;
+    }
+
+    /* Confirm gate modal */
+    .overlay {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 28, 26, 0.45);
+      display: none;
+      place-items: center;
+      padding: 20px;
+      z-index: 40;
+    }
+    .overlay.show { display: grid; }
+    .modal {
+      width: min(520px, 100%);
+      background: #fff;
+      border-radius: 18px;
+      padding: 22px;
+      box-shadow: var(--shadow);
+    }
+    .modal h2 {
+      font-family: var(--font-display);
+      margin: 0 0 8px;
+      font-size: 24px;
+      letter-spacing: -0.02em;
+    }
+    .modal p { margin: 0 0 14px; color: var(--muted); }
+    .spec-box {
+      background: var(--paper);
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      padding: 14px;
+      font-size: 14px;
+      line-height: 1.5;
+      margin-bottom: 16px;
+    }
+    .spec-box ul { margin: 8px 0 0; padding-left: 18px; }
+    .modal-actions { display: flex; gap: 10px; justify-content: flex-end; }
+  </style>
+</head>
+<body>
+  <div class="proto-bar">
+    <strong>Relay UX v1</strong>
+    <button type="button" data-screen="gate" class="active">1. 邀請碼入口</button>
+    <button type="button" data-screen="dash">2. 專案儀表板</button>
+    <button type="button" data-screen="workspace">3. 工作區</button>
+    <button type="button" id="btn-show-confirm">模擬：拆解確認門檻</button>
+    <span class="proto-note">點上方切換畫面 · 原型僅示意 UI／流程</span>
+  </div>
+
+  <!-- Screen: Gate -->
+  <section class="screen gate active" id="screen-gate">
+    <div class="gate-panel">
+      <p class="brand">Relay<span>.</span></p>
+      <p class="lede">用 harness 把構想交給 Cursor：拆解、實現、預覽——同一頁跑完。</p>
+      <div class="field">
+        <label for="invite">邀請碼</label>
+        <input id="invite" type="password" placeholder="輸入評審分享的口令" autocomplete="off" />
+      </div>
+      <div class="gate-actions">
+        <button class="btn btn-primary" type="button" id="btn-unlock">進入</button>
+      </div>
+      <p class="err" id="gate-err">邀請碼不正確，請再試一次。</p>
+      <p class="hint">原型示範碼：<code>relay-demo</code>（正式環境由你設定）</p>
+    </div>
+  </section>
+
+  <!-- Screen: Dashboard -->
+  <section class="screen" id="screen-dash">
+    <div class="dash">
+      <div class="dash-top">
+        <div>
+          <h1>你的專案</h1>
+          <p>多專案延展：新建、切換、各自保留階段與預覽狀態。</p>
+        </div>
+        <button class="btn btn-primary" type="button" id="btn-new-from-dash">新建專案</button>
+      </div>
+      <div class="project-grid">
+        <button class="project-tile" type="button" data-open-workspace>
+          <span class="pill">預覽就緒</span>
+          <div class="tile-title">團隊待辦板</div>
+          <p class="tile-meta">更新於今天 · 4 個階段完成</p>
+        </button>
+        <button class="project-tile" type="button" data-open-workspace>
+          <span class="pill warn">等待確認拆解</span>
+          <div class="tile-title">活動報名頁</div>
+          <p class="tile-meta">停在需求拆解門檻</p>
+        </button>
+        <button class="project-tile" type="button" data-open-workspace>
+          <span class="pill idle">草稿</span>
+          <div class="tile-title">個人作品集</div>
+          <p class="tile-meta">尚未送出構想</p>
+        </button>
+        <button class="project-tile new" type="button" id="btn-new-tile">＋ 從一句話開始</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- Screen: Workspace -->
+  <section class="screen" id="screen-workspace">
+    <div class="workspace">
+      <header class="ws-nav">
+        <button class="btn btn-ghost" type="button" data-screen="dash">← 專案</button>
+        <span class="sep"></span>
+        <span class="logo">Relay</span>
+        <span class="sep"></span>
+        <span class="proj-name">團隊待辦板</span>
+        <div class="spacer"></div>
+        <span class="pill" id="run-status">實現中 · Cursor</span>
+      </header>
+      <div class="ws-body">
+        <aside class="chat-pane">
+          <div class="stage-rail" aria-label="Harness 階段">
+            <div class="stage done"><span class="dot"></span>構想</div>
+            <div class="stage done"><span class="dot"></span>拆解</div>
+            <div class="stage blocked" id="stage-confirm"><span class="dot"></span>確認</div>
+            <div class="stage" id="stage-build"><span class="dot"></span>實現</div>
+            <div class="stage" id="stage-polish"><span class="dot"></span>優化</div>
+          </div>
+          <div class="messages" id="messages">
+            <div class="msg user">
+              <div class="who">你</div>
+              做一個簡單的團隊待辦板：可新增、勾選完成，資料要留下來。
+            </div>
+            <div class="msg system">
+              <div class="who">Harness</div>
+              已完成需求拆解。進入實現前需要你確認範圍（本 Demo 唯一人工門檻）。
+              <div class="activity" style="margin-top:10px">
+                <strong>範圍摘要</strong>
+                <ul style="margin:8px 0 0;padding-left:18px">
+                  <li>單頁待辦：新增／完成切換</li>
+                  <li>資料持久化</li>
+                  <li>不含帳號、通知、多人即時同步</li>
+                </ul>
+              </div>
+            </div>
+            <details class="activity">
+              <summary>活動 · 已處理 5 個步驟</summary>
+              <ol style="margin:8px 0 0;padding-left:18px;color:var(--muted)">
+                <li>解析構想關鍵實體</li>
+                <li>產出最小可行範圍</li>
+                <li>標註非目標</li>
+                <li>準備 Cursor 任務簡報</li>
+                <li>等待確認門檻</li>
+              </ol>
+            </details>
+          </div>
+          <div class="composer">
+            <textarea id="composer" placeholder="追加變更，例如：加上到期日欄位…"></textarea>
+            <div class="composer-row">
+              <small>進行中時新訊息會排隊</small>
+              <div style="display:flex;gap:8px">
+                <button class="btn btn-secondary" type="button" id="btn-stop">停止</button>
+                <button class="btn btn-primary" type="button" id="btn-send">送出</button>
+              </div>
+            </div>
+          </div>
+        </aside>
+        <section class="preview-pane">
+          <div class="preview-toolbar">
+            <span>App Viewer</span>
+            <div class="spacer"></div>
+            <div class="device-toggle" role="group" aria-label="預覽寬度">
+              <button type="button" class="on" data-device="desktop">桌面</button>
+              <button type="button" data-device="phone">手機</button>
+            </div>
+            <button class="btn btn-secondary" type="button" id="btn-reload" style="padding:6px 12px;font-size:12px">重新整理</button>
+          </div>
+          <div class="preview-frame" id="preview-frame">
+            <div class="preview-empty" id="preview-empty">
+              <div>
+                <h3>預覽尚空</h3>
+                <p>確認拆解後，Cursor 會在 Mac Mini 自動實作，完成即可在此操作。</p>
+              </div>
+            </div>
+            <div class="mini-app" id="preview-app" hidden>
+              <header>團隊待辦</header>
+              <main id="todo-list">
+                <div class="todo-item"><input type="checkbox" checked /> 寫筆試說明</div>
+                <div class="todo-item"><input type="checkbox" /> 部署 Cloudflare Tunnel</div>
+                <div class="todo-item"><input type="checkbox" /> 準備評審邀請碼</div>
+              </main>
+              <footer>
+                <input id="todo-input" placeholder="新增一筆…" />
+                <button class="btn btn-primary" type="button" id="todo-add">加入</button>
+              </footer>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </section>
+
+  <div class="overlay" id="confirm-overlay" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+    <div class="modal">
+      <h2 id="confirm-title">確認後開始實現</h2>
+      <p>這是唯一需要你點頭的門檻。確認後 harness 會自動呼叫 Cursor 完成實現與優化。</p>
+      <div class="spec-box">
+        <strong>將實作</strong>
+        <ul>
+          <li>待辦新增／勾選</li>
+          <li>重新整理後資料仍在</li>
+        </ul>
+        <strong style="display:block;margin-top:10px">刻意不做</strong>
+        <ul>
+          <li>登入、權限、即時協作</li>
+        </ul>
+      </div>
+      <div class="modal-actions">
+        <button class="btn btn-secondary" type="button" id="btn-revise">先改拆解</button>
+        <button class="btn btn-primary" type="button" id="btn-confirm-build">確認，開始實現</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const INVITE = "relay-demo";
+    const screens = {
+      gate: document.getElementById("screen-gate"),
+      dash: document.getElementById("screen-dash"),
+      workspace: document.getElementById("screen-workspace"),
+    };
+    const barButtons = document.querySelectorAll(".proto-bar [data-screen]");
+    const overlay = document.getElementById("confirm-overlay");
+
+    function showScreen(name) {
+      Object.entries(screens).forEach(([key, el]) => {
+        el.classList.toggle("active", key === name);
+      });
+      barButtons.forEach((btn) => {
+        btn.classList.toggle("active", btn.dataset.screen === name);
+      });
+    }
+
+    barButtons.forEach((btn) => {
+      btn.addEventListener("click", () => showScreen(btn.dataset.screen));
+    });
+    document.querySelectorAll("[data-screen='dash']").forEach((btn) => {
+      btn.addEventListener("click", () => showScreen("dash"));
+    });
+    document.querySelectorAll("[data-open-workspace]").forEach((btn) => {
+      btn.addEventListener("click", () => showScreen("workspace"));
+    });
+    document.getElementById("btn-new-from-dash").addEventListener("click", () => showScreen("workspace"));
+    document.getElementById("btn-new-tile").addEventListener("click", () => showScreen("workspace"));
+
+    document.getElementById("btn-unlock").addEventListener("click", () => {
+      const val = document.getElementById("invite").value.trim();
+      const err = document.getElementById("gate-err");
+      if (val === INVITE) {
+        err.style.display = "none";
+        showScreen("dash");
+      } else {
+        err.style.display = "block";
+      }
+    });
+
+    document.getElementById("btn-show-confirm").addEventListener("click", () => {
+      showScreen("workspace");
+      overlay.classList.add("show");
+      document.getElementById("preview-empty").hidden = false;
+      document.getElementById("preview-app").hidden = true;
+      document.getElementById("stage-confirm").className = "stage blocked";
+      document.getElementById("stage-build").className = "stage";
+      document.getElementById("stage-polish").className = "stage";
+      document.getElementById("run-status").textContent = "等待確認";
+      document.getElementById("run-status").className = "pill warn";
+    });
+
+    document.getElementById("btn-revise").addEventListener("click", () => {
+      overlay.classList.remove("show");
+    });
+
+    document.getElementById("btn-confirm-build").addEventListener("click", () => {
+      overlay.classList.remove("show");
+      document.getElementById("stage-confirm").className = "stage done";
+      document.getElementById("stage-build").className = "stage active";
+      document.getElementById("run-status").textContent = "實現中 · Cursor";
+      document.getElementById("run-status").className = "pill";
+      const messages = document.getElementById("messages");
+      const note = document.createElement("div");
+      note.className = "msg system";
+      note.innerHTML = '<div class="who">Harness</div>已確認。正在非互動呼叫 Cursor 實現…';
+      messages.appendChild(note);
+      messages.scrollTop = messages.scrollHeight;
+      setTimeout(() => {
+        document.getElementById("stage-build").className = "stage done";
+        document.getElementById("stage-polish").className = "stage done";
+        document.getElementById("run-status").textContent = "預覽就緒";
+        document.getElementById("preview-empty").hidden = true;
+        document.getElementById("preview-app").hidden = false;
+        const done = document.createElement("div");
+        done.className = "msg system";
+        done.innerHTML = '<div class="who">Harness</div>實現與優化完成。右側預覽可直接操作；資料會持久化。';
+        messages.appendChild(done);
+        messages.scrollTop = messages.scrollHeight;
+      }, 900);
+    });
+
+    document.querySelectorAll("[data-device]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("[data-device]").forEach((b) => b.classList.remove("on"));
+        btn.classList.add("on");
+        document.getElementById("preview-frame").classList.toggle("phone", btn.dataset.device === "phone");
+      });
+    });
+
+    document.getElementById("todo-add").addEventListener("click", () => {
+      const input = document.getElementById("todo-input");
+      const text = input.value.trim();
+      if (!text) return;
+      const row = document.createElement("div");
+      row.className = "todo-item";
+      row.innerHTML = `<input type="checkbox" /> ${text.replace(/</g, "&lt;")}`;
+      document.getElementById("todo-list").appendChild(row);
+      input.value = "";
+    });
+
+    document.getElementById("btn-send").addEventListener("click", () => {
+      const box = document.getElementById("composer");
+      const text = box.value.trim();
+      if (!text) return;
+      const messages = document.getElementById("messages");
+      const user = document.createElement("div");
+      user.className = "msg user";
+      user.innerHTML = `<div class="who">你</div>${text.replace(/</g, "&lt;")}`;
+      messages.appendChild(user);
+      const sys = document.createElement("div");
+      sys.className = "msg system";
+      sys.innerHTML = '<div class="who">Harness</div>已排入佇列。目前回合結束後會再跑拆解→（確認若範圍大變）→實現。';
+      messages.appendChild(sys);
+      messages.scrollTop = messages.scrollHeight;
+      box.value = "";
+    });
+
+    document.getElementById("btn-reload").addEventListener("click", () => {
+      const frame = document.getElementById("preview-frame");
+      frame.style.opacity = "0.4";
+      setTimeout(() => { frame.style.opacity = "1"; }, 200);
+    });
+  </script>
+</body>
+</html>

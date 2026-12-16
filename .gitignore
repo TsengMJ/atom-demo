@@ -1,0 +1,16 @@
+node_modules/
+dist/
+.next/
+build/
+data/*
+!data/.gitkeep
+workspaces/*
+!workspaces/.gitkeep
+.env
+.env.local
+*.log
+.DS_Store
+coverage/
+data/certs/
+apps/web/certificates/
+.cursor/

@@ -1,0 +1,13 @@
+{
+  "name": "@relay/harness",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@relay/cursor-runner": "workspace:*",
+    "@relay/asset-gen": "workspace:*"
+  }
+}

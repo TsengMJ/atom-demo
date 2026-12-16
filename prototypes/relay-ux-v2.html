@@ -1,0 +1,696 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Relay — UX Prototype v2</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700&family=IBM+Plex+Mono:wght@400;500&family=Syne:wght@600;700;800&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --ink: #101918;
+      --ink-2: #2a3b37;
+      --paper: #f4f7f5;
+      --panel: #ffffff;
+      --line: #d5e0db;
+      --teal: #0e8f78;
+      --teal-deep: #0a6a5a;
+      --teal-soft: #d8f5ec;
+      --blue: #2f6fed;
+      --muted: #667873;
+      --warn: #b45309;
+      --radius: 12px;
+      --shadow: 0 12px 40px rgba(16, 25, 24, 0.1);
+      --font: "DM Sans", sans-serif;
+      --display: "Syne", sans-serif;
+      --mono: "IBM Plex Mono", ui-monospace, monospace;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; font-family: var(--font); color: var(--ink); background: var(--paper); }
+    button, input, textarea { font: inherit; }
+    button { cursor: pointer; }
+
+    .proto-bar {
+      display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+      padding: 8px 14px; background: #0f1c1a; color: #eef5f2; font-size: 12px;
+    }
+    .proto-bar strong { font-family: var(--display); }
+    .proto-bar button {
+      border: 1px solid rgba(255,255,255,.2); background: transparent; color: inherit;
+      border-radius: 999px; padding: 5px 10px;
+    }
+    .proto-bar button.on, .proto-bar button:hover { background: var(--teal); border-color: var(--teal); }
+    .proto-bar .note { margin-left: auto; opacity: .65; }
+
+    .app {
+      height: calc(100vh - 40px);
+      display: grid;
+      grid-template-rows: 52px 1fr;
+    }
+
+    /* Top chrome like Atoms */
+    .topbar {
+      display: flex; align-items: center; gap: 10px;
+      padding: 0 14px; background: var(--panel); border-bottom: 1px solid var(--line);
+    }
+    .brand { font-family: var(--display); font-weight: 800; font-size: 18px; letter-spacing: -.03em; }
+    .brand span { color: var(--teal); }
+    .proj { color: var(--ink-2); font-weight: 600; max-width: 220px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .sep { width: 1px; height: 18px; background: var(--line); }
+    .spacer { flex: 1; }
+    .chip {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+      background: var(--teal-soft); color: var(--teal-deep);
+    }
+    .btn {
+      border: 1px solid var(--line); background: #fff; border-radius: 10px;
+      padding: 8px 12px; font-weight: 600; color: var(--ink);
+    }
+    .btn:hover { border-color: #b9cbc3; }
+    .btn-primary { background: var(--ink); color: #fff; border-color: var(--ink); }
+    .btn-primary:hover { background: var(--teal-deep); border-color: var(--teal-deep); }
+    .btn-blue { background: var(--blue); color: #fff; border-color: var(--blue); }
+
+    .body {
+      display: grid;
+      grid-template-columns: 340px 1fr;
+      min-height: 0;
+    }
+    @media (max-width: 960px) {
+      .body { grid-template-columns: 1fr; grid-template-rows: 42% 58%; }
+    }
+
+    /* Left chat */
+    .chat {
+      display: grid; grid-template-rows: auto 1fr auto;
+      border-right: 1px solid var(--line); background: #fbfcfb; min-height: 0;
+    }
+    .stages {
+      display: flex; gap: 6px; padding: 10px; overflow-x: auto; border-bottom: 1px solid var(--line);
+    }
+    .stage {
+      flex: 0 0 auto; display: flex; align-items: center; gap: 6px;
+      padding: 6px 10px; border-radius: 999px; font-size: 11px; font-weight: 700;
+      background: #e8efeb; color: var(--muted);
+    }
+    .stage i { width: 7px; height: 7px; border-radius: 50%; background: #9aada6; display: inline-block; }
+    .stage.done { background: var(--teal-soft); color: var(--teal-deep); }
+    .stage.done i { background: var(--teal); }
+    .stage.on { background: var(--ink); color: #fff; }
+    .stage.on i { background: #7dffd2; }
+
+    .msgs { overflow: auto; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
+    .bubble {
+      max-width: 95%; padding: 12px 14px; border-radius: 14px; font-size: 13.5px; line-height: 1.45;
+      background: #fff; border: 1px solid var(--line);
+    }
+    .bubble.user { align-self: flex-end; background: var(--ink); color: #fff; border-color: var(--ink); }
+    .who { font-size: 11px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; opacity: .55; margin-bottom: 6px; }
+    .suggest { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+    .suggest button {
+      border: 1px solid var(--line); background: #f3f6f4; border-radius: 999px;
+      padding: 6px 10px; font-size: 12px; color: var(--ink-2);
+    }
+    .composer { padding: 10px; border-top: 1px solid var(--line); }
+    .composer textarea {
+      width: 100%; min-height: 70px; resize: none; border: 1px solid var(--line);
+      border-radius: 12px; padding: 10px 12px; background: #fff;
+    }
+    .composer-row { display: flex; justify-content: space-between; align-items: center; margin-top: 8px; }
+    .composer-row small { color: var(--muted); }
+
+    /* Right main */
+    .main {
+      display: grid; grid-template-rows: 48px 1fr; min-height: 0; background: #e8eeea;
+    }
+    .main-tabs {
+      display: flex; align-items: center; gap: 4px; padding: 0 12px;
+      background: rgba(255,255,255,.85); border-bottom: 1px solid var(--line);
+    }
+    .tab {
+      width: 40px; height: 36px; border: 0; border-radius: 10px; background: transparent;
+      display: grid; place-items: center; color: var(--muted);
+    }
+    .tab svg { width: 18px; height: 18px; }
+    .tab.on { background: #e8f0ff; color: var(--blue); }
+    .tab:hover { background: #eef3f0; }
+    .main-tools { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+    .seg {
+      display: inline-flex; border: 1px solid var(--line); border-radius: 999px; overflow: hidden; background: #fff;
+    }
+    .seg button {
+      border: 0; background: transparent; padding: 6px 12px; font-size: 12px; font-weight: 600; color: var(--muted);
+    }
+    .seg button.on { background: var(--ink); color: #fff; }
+
+    .panel { display: none; min-height: 0; height: 100%; }
+    .panel.on { display: grid; }
+
+    /* Preview */
+    .panel-preview {
+      grid-template-rows: 1fr; padding: 12px;
+    }
+    .preview-shell {
+      margin: 0 auto; width: 100%; height: 100%;
+      background: #fff; border: 1px solid rgba(16,25,24,.12); border-radius: 16px;
+      box-shadow: var(--shadow); overflow: hidden; transition: width .2s ease;
+      display: grid; grid-template-rows: auto 1fr auto;
+    }
+    .preview-shell.mobile { width: min(390px, 100%); }
+    .mini-head {
+      padding: 14px 16px; border-bottom: 1px solid #eee;
+      font-family: var(--display); font-weight: 700; font-size: 18px;
+    }
+    .mini-body { padding: 14px 16px; overflow: auto; }
+    .todo { display: flex; gap: 10px; align-items: center; padding: 10px 0; border-bottom: 1px solid #f1f1f1; font-size: 14px; }
+    .mini-foot { display: flex; gap: 8px; padding: 12px; border-top: 1px solid #eee; }
+    .mini-foot input { flex: 1; border: 1px solid #ddd; border-radius: 10px; padding: 10px 12px; }
+
+    /* Code */
+    .panel-code {
+      grid-template-columns: 240px 1fr; background: #fff;
+    }
+    .files {
+      border-right: 1px solid var(--line); display: grid; grid-template-rows: auto 1fr auto; min-height: 0; background: #fafcfb;
+    }
+    .files .search {
+      margin: 10px; border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; background: #fff;
+    }
+    .tree { overflow: auto; padding: 4px 8px 12px; font-size: 13px; }
+    .tree details { margin-left: 8px; }
+    .tree summary { list-style: none; cursor: pointer; padding: 4px 6px; border-radius: 6px; color: var(--ink-2); }
+    .tree summary::-webkit-details-marker { display: none; }
+    .tree summary::before { content: "▸ "; color: var(--muted); }
+    .tree details[open] > summary::before { content: "▾ "; }
+    .tree .file {
+      display: block; width: 100%; text-align: left; border: 0; background: transparent;
+      padding: 5px 6px 5px 18px; border-radius: 6px; color: var(--ink-2);
+    }
+    .tree .file:hover, .tree .file.on { background: #e8f0ff; color: var(--blue); }
+    .export {
+      margin: 10px; border: 1px solid var(--line); background: #fff; border-radius: 10px; padding: 10px; font-weight: 600;
+    }
+    .editor {
+      display: grid; grid-template-rows: 40px 1fr; min-height: 0;
+    }
+    .editor-tabs {
+      display: flex; align-items: center; gap: 8px; padding: 0 12px; border-bottom: 1px solid var(--line); font-size: 13px;
+    }
+    .editor-tabs .fname { font-family: var(--mono); font-weight: 500; }
+    .code {
+      margin: 0; padding: 16px 18px; overflow: auto; font-family: var(--mono); font-size: 12.5px;
+      line-height: 1.55; white-space: pre; background: #fff; color: #1d2a27;
+    }
+    .code .k { color: #0b6bcb; }
+    .code .t { color: #0a7a55; }
+    .code .c { color: #8a97a0; }
+
+    /* Assets */
+    .panel-assets {
+      grid-template-rows: auto auto 1fr; background: #fff; padding: 0;
+    }
+    .assets-toolbar {
+      display: flex; align-items: center; gap: 10px; padding: 12px 14px; border-bottom: 1px solid var(--line);
+    }
+    .assets-toolbar input {
+      flex: 1; max-width: 360px; margin: 0 auto; border: 1px solid var(--line);
+      border-radius: 999px; padding: 9px 14px; background: #f7faf8;
+    }
+    .filters { display: flex; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+    .filters button {
+      border: 0; background: transparent; padding: 6px 12px; border-radius: 999px;
+      font-size: 13px; font-weight: 600; color: var(--muted);
+    }
+    .filters button.on { background: #e8f0ff; color: var(--blue); }
+    .asset-grid {
+      overflow: auto; padding: 14px; display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 14px;
+      align-content: start;
+    }
+    .asset {
+      border: 1px solid var(--line); border-radius: 14px; overflow: hidden; background: #fff;
+      box-shadow: 0 1px 0 rgba(16,25,24,.03);
+    }
+    .thumb {
+      aspect-ratio: 16/10; display: grid; place-items: center; position: relative;
+      background: linear-gradient(145deg, #d9efe7, #e7eef8);
+      color: var(--ink-2); font-weight: 700; font-size: 13px;
+    }
+    .thumb.img { background:
+      linear-gradient(120deg, rgba(14,143,120,.35), rgba(47,111,237,.25)),
+      url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='100'%3E%3Crect fill='%23cfe8df' width='160' height='100'/%3E%3Ccircle cx='120' cy='28' r='16' fill='%23f6e7a5'/%3E%3Cpath d='M0 70 L40 45 L70 62 L110 38 L160 70 V100 H0Z' fill='%237d9b8d'/%3E%3C/svg%3E") center/cover;
+      color: transparent;
+    }
+    .thumb .badge {
+      position: absolute; left: 8px; top: 8px; background: rgba(16,25,24,.75); color: #fff;
+      font-size: 10px; padding: 3px 7px; border-radius: 999px; letter-spacing: .04em;
+    }
+    .asset meta, .asset .meta {
+      display: block; padding: 10px 12px 12px;
+    }
+    .asset .name { font-size: 13px; font-weight: 600; margin: 0 0 4px; word-break: break-all; }
+    .asset .from { margin: 0; font-size: 12px; color: var(--muted); }
+
+    .empty {
+      grid-column: 1 / -1; text-align: center; color: var(--muted); padding: 48px 20px;
+    }
+
+    /* Modal */
+    .overlay {
+      position: fixed; inset: 0; background: rgba(16,25,24,.45);
+      display: none; place-items: center; padding: 20px; z-index: 30;
+    }
+    .overlay.show { display: grid; }
+    .modal {
+      width: min(500px, 100%); background: #fff; border-radius: 16px; padding: 20px; box-shadow: var(--shadow);
+    }
+    .modal h2 { font-family: var(--display); margin: 0 0 8px; font-size: 22px; }
+    .modal p { margin: 0 0 12px; color: var(--muted); font-size: 14px; }
+    .spec {
+      background: var(--paper); border: 1px solid var(--line); border-radius: 12px;
+      padding: 12px; font-size: 13px; margin-bottom: 14px;
+    }
+    .modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
+
+    /* Gate / Dash simplified entry */
+    .screen { display: none; height: calc(100vh - 40px); }
+    .screen.on { display: block; }
+    .gate-wrap {
+      height: 100%; display: grid; place-items: center; padding: 24px;
+      background:
+        radial-gradient(900px 500px at 15% 0%, #d8f5ec, transparent 55%),
+        radial-gradient(700px 400px at 100% 10%, #dde7ff, transparent 50%),
+        var(--paper);
+    }
+    .gate-card { width: min(420px, 100%); }
+    .gate-card h1 { font-family: var(--display); font-size: 56px; margin: 0 0 8px; letter-spacing: -.04em; line-height: .95; }
+    .gate-card h1 span { color: var(--teal); }
+    .gate-card p { color: var(--muted); margin: 0 0 20px; }
+    .gate-card input {
+      width: 100%; border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; margin-bottom: 12px;
+    }
+    .dash { max-width: 1000px; margin: 0 auto; padding: 28px 18px; }
+    .dash h1 { font-family: var(--display); font-size: 34px; margin: 0 0 6px; letter-spacing: -.03em; }
+    .dash > p { color: var(--muted); margin: 0 0 22px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px; }
+    .tile {
+      text-align: left; border: 1px solid var(--line); background: #fff; border-radius: 14px;
+      padding: 16px; box-shadow: var(--shadow);
+    }
+    .tile h3 { font-family: var(--display); margin: 10px 0 4px; font-size: 20px; }
+    .tile p { margin: 0; color: var(--muted); font-size: 13px; }
+    .tile.new { border-style: dashed; box-shadow: none; background: transparent; color: var(--muted); min-height: 120px; display: grid; place-items: center; font-weight: 700; }
+  </style>
+</head>
+<body>
+  <div class="proto-bar">
+    <strong>Relay UX v2</strong>
+    <button type="button" data-go="gate" class="on">入口</button>
+    <button type="button" data-go="dash">儀表板</button>
+    <button type="button" data-go="app">工作區</button>
+    <button type="button" id="btn-modal">模擬確認門檻</button>
+    <span class="note">對齊 Atoms：左聊天 · 右 Preview / Code / Assets</span>
+  </div>
+
+  <!-- Gate -->
+  <section class="screen on" id="screen-gate">
+    <div class="gate-wrap">
+      <div class="gate-card">
+        <h1>Relay<span>.</span></h1>
+        <p>Harness 編排構想→拆解→Cursor 實現；Preview／Code／Assets 同一工作區。</p>
+        <input id="invite" type="password" placeholder="邀請碼" value="" />
+        <button class="btn btn-primary" type="button" id="unlock" style="width:100%">進入</button>
+        <p style="margin-top:12px;font-size:13px;color:var(--muted)">示範碼 <code>relay-demo</code></p>
+      </div>
+    </div>
+  </section>
+
+  <!-- Dashboard -->
+  <section class="screen" id="screen-dash">
+    <div class="dash">
+      <div style="display:flex;justify-content:space-between;align-items:end;gap:12px;margin-bottom:8px">
+        <div>
+          <h1>你的專案</h1>
+          <p>新建直接進工作區；第一則訊息＝構想。</p>
+        </div>
+        <button class="btn btn-primary" type="button" data-go="app">新建專案</button>
+      </div>
+      <div class="grid">
+        <button class="tile" type="button" data-go="app">
+          <span class="chip">預覽就緒</span>
+          <h3>團隊待辦板</h3>
+          <p>含 Code／Assets 示範產物</p>
+        </button>
+        <button class="tile" type="button" data-go="app">
+          <span class="chip" style="background:#ffedd5;color:var(--warn)">等待確認</span>
+          <h3>活動報名頁</h3>
+          <p>停在拆解門檻</p>
+        </button>
+        <button class="tile new" type="button" data-go="app">＋ 從一句話開始</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- Workspace -->
+  <section class="screen" id="screen-app">
+    <div class="app">
+      <header class="topbar">
+        <button class="btn" type="button" data-go="dash" style="padding:6px 10px">←</button>
+        <div class="brand">Relay<span>.</span></div>
+        <span class="sep"></span>
+        <div class="proj">團隊待辦板</div>
+        <span class="chip" id="status-chip">預覽就緒</span>
+        <div class="spacer"></div>
+        <button class="btn" type="button">Share</button>
+        <button class="btn btn-blue" type="button">Publish</button>
+      </header>
+
+      <div class="body">
+        <aside class="chat">
+          <div class="stages">
+            <div class="stage done"><i></i>構想</div>
+            <div class="stage done"><i></i>拆解</div>
+            <div class="stage done"><i></i>確認</div>
+            <div class="stage done"><i></i>實現</div>
+            <div class="stage on"><i></i>就緒</div>
+          </div>
+          <div class="msgs">
+            <div class="bubble user">
+              <div class="who">你</div>
+              做一個簡單的團隊待辦板：可新增、勾選完成，資料要留下來。
+            </div>
+            <div class="bubble">
+              <div class="who">Harness · Cursor</div>
+              已完成實現。右側可切換 Preview／Code／Assets。Preview 支援 Web／Mobile 寬度。
+              <div class="suggest">
+                <button type="button">加上到期日</button>
+                <button type="button">匯出 JSON</button>
+                <button type="button">優化小螢幕</button>
+              </div>
+            </div>
+          </div>
+          <div class="composer">
+            <textarea placeholder="Ask Relay to iterate on your idea…"></textarea>
+            <div class="composer-row">
+              <small>進行中時會排隊</small>
+              <button class="btn btn-primary" type="button">送出</button>
+            </div>
+          </div>
+        </aside>
+
+        <section class="main">
+          <div class="main-tabs">
+            <button class="tab on" type="button" data-panel="preview" title="Preview" aria-label="Preview">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+            <button class="tab" type="button" data-panel="code" title="Code" aria-label="Code">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m8 6-6 6 6 6M16 6l6 6-6 6"/></svg>
+            </button>
+            <button class="tab" type="button" data-panel="assets" title="Assets" aria-label="Assets">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+            </button>
+            <div class="main-tools" id="preview-tools">
+              <div class="seg" role="group" aria-label="Preview device">
+                <button type="button" class="on" data-device="web">Web</button>
+                <button type="button" data-device="mobile">Mobile</button>
+              </div>
+              <button class="btn" type="button" style="padding:6px 10px;font-size:12px">Reload</button>
+            </div>
+            <div class="main-tools" id="code-tools" hidden>
+              <button class="btn" type="button" style="padding:6px 10px;font-size:12px">Copy</button>
+              <button class="btn" type="button" style="padding:6px 10px;font-size:12px">Download</button>
+            </div>
+            <div class="main-tools" id="assets-tools" hidden>
+              <button class="btn" type="button" style="padding:6px 10px;font-size:12px">Upload</button>
+              <button class="btn btn-primary" type="button" style="padding:6px 10px;font-size:12px">+ Create</button>
+            </div>
+          </div>
+
+          <!-- Preview panel -->
+          <div class="panel panel-preview on" id="panel-preview">
+            <div class="preview-shell" id="preview-shell">
+              <div class="mini-head">團隊待辦</div>
+              <div class="mini-body" id="todo-list">
+                <label class="todo"><input type="checkbox" checked /> 寫筆試說明</label>
+                <label class="todo"><input type="checkbox" /> 設定 Cloudflare Tunnel</label>
+                <label class="todo"><input type="checkbox" /> 準備評審邀請碼</label>
+              </div>
+              <div class="mini-foot">
+                <input id="todo-input" placeholder="新增一筆…" />
+                <button class="btn btn-primary" type="button" id="todo-add">加入</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Code panel -->
+          <div class="panel panel-code" id="panel-code">
+            <div class="files">
+              <input class="search" placeholder="Search files" />
+              <div class="tree">
+                <details open>
+                  <summary>app</summary>
+                  <details open>
+                    <summary>frontend</summary>
+                    <details open>
+                      <summary>src</summary>
+                      <button class="file" type="button" data-file="app.tsx">app.tsx</button>
+                      <button class="file on" type="button" data-file="store.ts">store.ts</button>
+                      <button class="file" type="button" data-file="styles.css">styles.css</button>
+                    </details>
+                    <button class="file" type="button" data-file="index.html">index.html</button>
+                  </details>
+                  <details>
+                    <summary>backend</summary>
+                    <button class="file" type="button" data-file="server.ts">server.ts</button>
+                  </details>
+                </details>
+              </div>
+              <button class="export" type="button">Export Project</button>
+            </div>
+            <div class="editor">
+              <div class="editor-tabs">
+                <span class="fname" id="code-fname">store.ts</span>
+                <div class="spacer"></div>
+                <span style="font-size:12px;color:var(--muted)">可檢視 · 本原型示意編輯</span>
+              </div>
+              <pre class="code" id="code-view" contenteditable="true" spellcheck="false"></pre>
+            </div>
+          </div>
+
+          <!-- Assets panel -->
+          <div class="panel panel-assets" id="panel-assets">
+            <div class="assets-toolbar">
+              <input placeholder="Search assets" />
+            </div>
+            <div class="filters">
+              <button type="button" class="on" data-filter="all">All</button>
+              <button type="button" data-filter="image">Images</button>
+              <button type="button" data-filter="video">Video</button>
+              <button type="button" data-filter="audio">Audio</button>
+            </div>
+            <div class="asset-grid" id="asset-grid"></div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </section>
+
+  <div class="overlay" id="overlay">
+    <div class="modal">
+      <h2>確認後開始實現</h2>
+      <p>唯一人工門檻。確認後自動呼叫 Cursor。</p>
+      <div class="spec">
+        <strong>將實作</strong>：待辦新增／勾選、持久化<br />
+        <strong>不做</strong>：登入、即時協作
+      </div>
+      <div class="modal-actions">
+        <button class="btn" type="button" id="modal-cancel">先改拆解</button>
+        <button class="btn btn-primary" type="button" id="modal-ok">確認，開始實現</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const files = {
+      "store.ts": `<span class="c">// Persistent todo store</span>
+<span class="k">export type</span> <span class="t">Todo</span> = {
+  id: <span class="t">string</span>;
+  title: <span class="t">string</span>;
+  done: <span class="t">boolean</span>;
+};
+
+<span class="k">export function</span> loadTodos(): <span class="t">Todo</span>[] {
+  <span class="k">const</span> raw = localStorage.getItem(<span class="t">"todos"</span>);
+  <span class="k">return</span> raw ? JSON.parse(raw) : [];
+}
+
+<span class="k">export function</span> saveTodos(items: <span class="t">Todo</span>[]) {
+  localStorage.setItem(<span class="t">"todos"</span>, JSON.stringify(items));
+}`,
+      "app.tsx": `<span class="k">export function</span> <span class="t">App</span>() {
+  <span class="k">return</span> (
+    &lt;main&gt;
+      &lt;h1&gt;團隊待辦&lt;/h1&gt;
+      {/* list + composer */}
+    &lt;/main&gt;
+  );
+}`,
+      "styles.css": `<span class="t">:root</span> {
+  --bg: #f4f7f5;
+  --ink: #101918;
+}
+
+<span class="t">body</span> {
+  margin: 0;
+  font-family: system-ui, sans-serif;
+}`,
+      "index.html": `&lt;!doctype html&gt;
+&lt;html lang="zh-Hant"&gt;
+  &lt;body&gt;
+    &lt;div id="root"&gt;&lt;/div&gt;
+  &lt;/body&gt;
+&lt;/html&gt;`,
+      "server.ts": `<span class="k">import</span> express <span class="k">from</span> <span class="t">"express"</span>;
+
+<span class="k">const</span> app = express();
+app.get(<span class="t">"/api/health"</span>, (_req, res) => res.json({ ok: true }));
+app.listen(3000);`
+    };
+
+    const assets = [
+      { id: 1, name: "hero-board.png", type: "image", label: "IMG" },
+      { id: 2, name: "empty-state.png", type: "image", label: "IMG" },
+      { id: 3, name: "demo-walkthrough.mp4", type: "video", label: "VIDEO" },
+      { id: 4, name: "success-chime.mp3", type: "audio", label: "AUDIO" },
+      { id: 5, name: "icon-check.svg", type: "image", label: "IMG" },
+      { id: 6, name: "onboarding-voice.wav", type: "audio", label: "AUDIO" }
+    ];
+
+    const screens = {
+      gate: document.getElementById("screen-gate"),
+      dash: document.getElementById("screen-dash"),
+      app: document.getElementById("screen-app")
+    };
+
+    function go(name) {
+      Object.entries(screens).forEach(([k, el]) => el.classList.toggle("on", k === name));
+      document.querySelectorAll(".proto-bar [data-go]").forEach((b) => {
+        b.classList.toggle("on", b.dataset.go === name);
+      });
+    }
+
+    document.querySelectorAll("[data-go]").forEach((btn) => {
+      btn.addEventListener("click", () => go(btn.dataset.go));
+    });
+
+    document.getElementById("unlock").addEventListener("click", () => {
+      if (document.getElementById("invite").value.trim() === "relay-demo") go("dash");
+      else alert("邀請碼不正確（示範：relay-demo）");
+    });
+
+    // Panels
+    const panels = {
+      preview: document.getElementById("panel-preview"),
+      code: document.getElementById("panel-code"),
+      assets: document.getElementById("panel-assets")
+    };
+    const tools = {
+      preview: document.getElementById("preview-tools"),
+      code: document.getElementById("code-tools"),
+      assets: document.getElementById("assets-tools")
+    };
+
+    function showPanel(name) {
+      Object.entries(panels).forEach(([k, el]) => el.classList.toggle("on", k === name));
+      Object.entries(tools).forEach(([k, el]) => { el.hidden = k !== name; });
+      document.querySelectorAll(".main-tabs .tab").forEach((t) => {
+        t.classList.toggle("on", t.dataset.panel === name);
+      });
+    }
+
+    document.querySelectorAll("[data-panel]").forEach((btn) => {
+      btn.addEventListener("click", () => showPanel(btn.dataset.panel));
+    });
+
+    document.querySelectorAll("[data-device]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("[data-device]").forEach((b) => b.classList.remove("on"));
+        btn.classList.add("on");
+        document.getElementById("preview-shell").classList.toggle("mobile", btn.dataset.device === "mobile");
+      });
+    });
+
+    // Code files
+    document.getElementById("code-view").innerHTML = files["store.ts"];
+    document.querySelectorAll(".tree .file").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".tree .file").forEach((b) => b.classList.remove("on"));
+        btn.classList.add("on");
+        const name = btn.dataset.file;
+        document.getElementById("code-fname").textContent = name;
+        document.getElementById("code-view").innerHTML = files[name] || "// empty";
+      });
+    });
+
+    // Assets
+    const grid = document.getElementById("asset-grid");
+    function renderAssets(filter) {
+      const list = assets.filter((a) => filter === "all" || a.type === filter);
+      if (!list.length) {
+        grid.innerHTML = `<div class="empty">此類型尚無媒體檔。Upload 或由 Cursor 生成後會出現在這裡。</div>`;
+        return;
+      }
+      grid.innerHTML = list.map((a) => `
+        <article class="asset" data-type="${a.type}">
+          <div class="thumb ${a.type === "image" ? "img" : ""}">
+            <span class="badge">${a.label}</span>
+            ${a.type === "image" ? "" : a.type.toUpperCase()}
+          </div>
+          <div class="meta">
+            <p class="name">${a.name}</p>
+            <p class="from">From this project</p>
+          </div>
+        </article>
+      `).join("");
+    }
+    renderAssets("all");
+    document.querySelectorAll("[data-filter]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("[data-filter]").forEach((b) => b.classList.remove("on"));
+        btn.classList.add("on");
+        renderAssets(btn.dataset.filter);
+      });
+    });
+
+    // Todo demo
+    document.getElementById("todo-add").addEventListener("click", () => {
+      const input = document.getElementById("todo-input");
+      const t = input.value.trim();
+      if (!t) return;
+      const row = document.createElement("label");
+      row.className = "todo";
+      row.innerHTML = `<input type="checkbox" /> ${t.replace(/</g, "&lt;")}`;
+      document.getElementById("todo-list").appendChild(row);
+      input.value = "";
+    });
+
+    // Modal
+    const overlay = document.getElementById("overlay");
+    document.getElementById("btn-modal").addEventListener("click", () => {
+      go("app");
+      overlay.classList.add("show");
+    });
+    document.getElementById("modal-cancel").addEventListener("click", () => overlay.classList.remove("show"));
+    document.getElementById("modal-ok").addEventListener("click", () => {
+      overlay.classList.remove("show");
+      document.getElementById("status-chip").textContent = "實現中 · Cursor";
+      setTimeout(() => {
+        document.getElementById("status-chip").textContent = "預覽就緒";
+        showPanel("preview");
+      }, 700);
+    });
+  </script>
+</body>
+</html>

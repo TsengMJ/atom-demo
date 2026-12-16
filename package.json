@@ -1,0 +1,22 @@
+{
+  "name": "relay-monorepo",
+  "private": true,
+  "scripts": {
+    "dev": "pnpm --filter @relay/web dev",
+    "build": "pnpm --filter @relay/web build",
+    "start": "pnpm --filter @relay/web start",
+    "test": "pnpm --filter @relay/cursor-runner test",
+    "db:migrate": "pnpm --filter @relay/web db:migrate"
+  },
+  "packageManager": "pnpm@9.15.0",
+  "engines": {
+    "node": ">=22"
+  },
+  "devDependencies": {
+    "@types/node": "^20",
+    "node-gyp": "^13.2.0",
+    "selfsigned": "^5.5.0",
+    "typescript": "^5",
+    "vitest": "^5.1.2"
+  }
+}
