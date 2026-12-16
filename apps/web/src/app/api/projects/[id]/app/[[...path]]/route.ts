@@ -43,18 +43,30 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string; pat
     // SPA fallback
     const index = path.join(dist, "index.html");
     if (!fs.existsSync(index)) return new Response("Not found", { status: 404 });
-    return new Response(fs.readFileSync(index), {
-      headers: {
-        "Content-Type": "text/html; charset=utf-8",
-        "Cache-Control": "no-store",
-      },
-    });
+    return htmlResponse(id, fs.readFileSync(index, "utf8"));
   }
 
   const ext = path.extname(target).toLowerCase();
+  if (ext === ".html") {
+    return htmlResponse(id, fs.readFileSync(target, "utf8"));
+  }
   return new Response(fs.readFileSync(target), {
     headers: {
       "Content-Type": MIME[ext] || "application/octet-stream",
+      "Cache-Control": "no-store",
+    },
+  });
+}
+
+/** Ensure Vite relative ./assets resolve under /app/ even if URL lost its trailing slash (308). */
+function htmlResponse(projectId: string, html: string) {
+  const baseHref = `/api/projects/${projectId}/app/`;
+  const withBase = /<base\s/i.test(html)
+    ? html
+    : html.replace(/<head([^>]*)>/i, `<head$1><base href="${baseHref}">`);
+  return new Response(withBase, {
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
     },
   });

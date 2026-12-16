@@ -2,11 +2,22 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
-import { STARTERS } from "@/lib/starters";
+import { startersForLang } from "@/lib/starters";
 import { StarterChips } from "@/components/StarterChips";
 import { EmptyHeroArt } from "@/components/EmptyHeroArt";
 import { FormattedMessage } from "@/components/FormattedMessage";
 import { FileTree } from "@/components/FileTree";
+import { AppShell } from "@/components/AppShell";
+import { SuggestChips, chipsForStatus } from "@/components/SuggestChips";
+import { plainStatus } from "@/lib/status-copy";
+import { shellCopy } from "@/lib/shell-copy";
+import {
+  getPanelForProject,
+  loadShellPrefs,
+  saveShellPrefs,
+  setPanelForProject,
+  type PanelKey,
+} from "@/lib/shell-prefs";
 
 type Message = {
   id: string;
@@ -31,7 +42,10 @@ export default function ProjectWorkspacePage() {
   const [messages, setMessages] = useState<Message[]>([]);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const [composer, setComposer] = useState("");
-  const [panel, setPanel] = useState<"preview" | "code" | "assets">("preview");
+  const [panel, setPanel] = useState<PanelKey>("preview");
+  const [toast, setToast] = useState<{ title: string; link?: string } | null>(null);
+  const [shellPrefs, setShellPrefs] = useState(() => loadShellPrefs());
+  const prevStatusRef = useRef<string>("");
   const [device, setDevice] = useState<"web" | "mobile">("web");
   const [previewRev, setPreviewRev] = useState(0);
   const [assets, setAssets] = useState<Asset[]>([]);
@@ -40,7 +54,7 @@ export default function ProjectWorkspacePage() {
   const [filePath, setFilePath] = useState("");
   const [fileContent, setFileContent] = useState("");
   const [busy, setBusy] = useState(false);
-  const [statusNote, setStatusNote] = useState("Draft");
+  const [statusNote, setStatusNote] = useState("draft");
   const [pendingConfirmId, setPendingConfirmId] = useState<string | null>(null);
   const [assetReady, setAssetReady] = useState<boolean | null>(null);
   const [chatWidth, setChatWidth] = useState(360);
@@ -56,6 +70,9 @@ export default function ProjectWorkspacePage() {
   const cancelTitleEditRef = useRef(false);
   /** Avoid empty-state flash before first project fetch settles. */
   const [bootstrapped, setBootstrapped] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [accessGate, setAccessGate] = useState<"checking" | "ok" | "login">("checking");
+  const loadSeqRef = useRef(0);
 
   const emptyChat = useMemo(
     () =>
@@ -85,18 +102,40 @@ export default function ProjectWorkspacePage() {
 
   useEffect(() => {
     try {
-      const saved = localStorage.getItem("relay.split.chatWidth");
-      if (saved) {
-        const n = Number(saved);
-        if (Number.isFinite(n) && n >= 240 && n <= 720) {
-          setChatWidth(n);
-          chatWidthRef.current = n;
-        }
-      }
+      const prefs = loadShellPrefs();
+      setShellPrefs(prefs);
+      setChatWidth(prefs.chatWidth);
+      chatWidthRef.current = prefs.chatWidth;
+      if (id) setPanel(getPanelForProject(prefs, id));
     } catch {
       /* ignore */
     }
-  }, []);
+  }, [id]);
+
+  useEffect(() => {
+    if (!id) return;
+    const prev = prevStatusRef.current;
+    prevStatusRef.current = statusNote;
+    // Skip navigation bootstrap ("" / draft → ready). Only auto-switch when a live build finishes.
+    if (!prev || prev === "draft") return;
+    if (shellPrefs.autoPreview && prev !== "ready" && statusNote === "ready" && panel !== "preview") {
+      selectPanel("preview");
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [statusNote, id]);
+
+  function selectPanel(next: PanelKey) {
+    setPanel(next);
+    if (!id) return;
+    const prefs = setPanelForProject(loadShellPrefs(), id, next);
+    saveShellPrefs(prefs);
+    setShellPrefs(prefs);
+  }
+
+  function showToast(title: string, link?: string) {
+    setToast({ title, link });
+    window.setTimeout(() => setToast(null), 2800);
+  }
 
   useEffect(() => {
     if (!draggingSplit) return;
@@ -134,12 +173,39 @@ export default function ProjectWorkspacePage() {
   }, [draggingSplit]);
 
   const load = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     const res = await fetch(`/api/projects/${id}`);
+    if (seq !== loadSeqRef.current) return;
+    if (res.status === 401) {
+      setAccessGate("login");
+      router.replace("/login");
+      return;
+    }
+    if (res.status === 403 || res.status === 404) {
+      const me = await fetch("/api/auth/me");
+      const meData = await me.json().catch(() => ({}));
+      if (seq !== loadSeqRef.current) return;
+      if (meData.authEnabled && me.status === 401) {
+        setAccessGate("login");
+        router.replace("/login");
+        return;
+      }
+      setAccessGate("ok");
+      setLoadError(res.status === 404 ? "專案不存在" : "沒有權限查看此專案");
+      setBootstrapped(true);
+      window.setTimeout(() => router.replace("/"), 1600);
+      return;
+    }
     if (!res.ok) {
+      setAccessGate("ok");
+      setLoadError("載入專案失敗，請稍後重試");
       setBootstrapped(true);
       return;
     }
     const data = await res.json();
+    if (seq !== loadSeqRef.current) return;
+    setAccessGate("ok");
+    setLoadError(null);
     setProject(data.project);
     setMessages(data.messages || []);
     setAssets(data.assets || []);
@@ -162,14 +228,24 @@ export default function ProjectWorkspacePage() {
       setPendingConfirmId(pending?.id || null);
     }
     setBootstrapped(true);
-  }, [id]);
+  }, [id, router]);
 
   useEffect(() => {
     setBootstrapped(false);
+    setAccessGate("checking");
+    setLoadError(null);
     setProject(null);
     setMessages([]);
     setPendingConfirmId(null);
     setStatusNote("draft");
+    setComposer("");
+    setFilePath("");
+    setFileContent("");
+    setFiles([]);
+    setBusy(false);
+    setPreviewSrc(null);
+    setPreviewRev(0);
+    prevStatusRef.current = "";
     void load();
   }, [load]);
 
@@ -243,10 +319,12 @@ export default function ProjectWorkspacePage() {
   }, [bootstrapped, clarifyPending, load]);
 
   useEffect(() => {
+    const seq = loadSeqRef.current;
     if (panel === "code") {
       fetch(`/api/projects/${id}/files?tree=1`)
         .then((r) => r.json())
         .then((d) => {
+          if (seq !== loadSeqRef.current) return;
           const entries = (d.entries || []).filter((e: FileEntry) => e.type === "file");
           setFiles(entries);
           const nextPath =
@@ -255,21 +333,32 @@ export default function ProjectWorkspacePage() {
               : String(d.preferred || entries[0]?.path || "");
           if (nextPath && nextPath !== filePath) setFilePath(nextPath);
         })
-        .catch(() => setFiles([]));
+        .catch(() => {
+          if (seq === loadSeqRef.current) setFiles([]);
+        });
     }
     if (panel === "assets") {
       fetch(`/api/projects/${id}/assets?type=${assetFilter}`)
         .then((r) => r.json())
-        .then((d) => setAssets(d.assets || []));
+        .then((d) => {
+          if (seq !== loadSeqRef.current) return;
+          setAssets(d.assets || []);
+        });
     }
   }, [panel, id, assetFilter, previewRev]);
 
   useEffect(() => {
     if (panel !== "code" || !filePath) return;
+    const seq = loadSeqRef.current;
     fetch(`/api/projects/${id}/files?file=${encodeURIComponent(filePath)}`)
       .then((r) => r.json())
-      .then((d) => setFileContent(d.content || ""))
-      .catch(() => setFileContent(""));
+      .then((d) => {
+        if (seq !== loadSeqRef.current) return;
+        setFileContent(d.content || "");
+      })
+      .catch(() => {
+        if (seq === loadSeqRef.current) setFileContent("");
+      });
   }, [panel, id, filePath, previewRev]);
 
   // Preview: prefer Vite dist via /app; legacy HTML shell via opaque blob (2B)
@@ -289,7 +378,8 @@ export default function ProjectWorkspacePage() {
     }
     (async () => {
       try {
-        const appUrl = `/api/projects/${id}/app/?r=${previewRev}`;
+        // Prefer index.html — `/app/` 308-redirects to `/app` and breaks Vite relative assets.
+        const appUrl = `/api/projects/${id}/app/index.html?r=${previewRev}`;
         const appProbe = await fetch(appUrl, { method: "GET", credentials: "same-origin" });
         if (cancelled) return;
         if (appProbe.ok) {
@@ -305,7 +395,8 @@ export default function ProjectWorkspacePage() {
           if (cancelled) return;
           if (meta.mode === "app" && meta.path) {
             revokeBlob();
-            setPreviewSrc(`${meta.path}?r=${previewRev}`);
+            const path = meta.path.endsWith("/") ? `${meta.path}index.html` : meta.path;
+            setPreviewSrc(`${path}?r=${previewRev}`);
           } else {
             setPreviewSrc(null);
           }
@@ -380,7 +471,7 @@ export default function ProjectWorkspacePage() {
       }
       setComposer("");
       if (data.needsIntentConfirm && data.messageId) setPendingConfirmId(data.messageId);
-      else setPendingConfirmId(null);
+      else if (!data.classifying) setPendingConfirmId(null);
       await load();
     } finally {
       setBusy(false);
@@ -438,13 +529,13 @@ export default function ProjectWorkspacePage() {
     });
     const data = await res.json();
     if (data.previewRev) setPreviewRev(data.previewRev);
-    setPanel("preview");
+    selectPanel("preview");
   }
 
   function share() {
     const url = `${window.location.origin}/api/share/${project?.share_token}`;
-    navigator.clipboard?.writeText(url);
-    alert(`Share link copied:\n${url}`);
+    navigator.clipboard?.writeText(url).catch(() => {});
+    showToast("連結已複製", url);
   }
 
   function beginEditTitle() {
@@ -494,14 +585,25 @@ export default function ProjectWorkspacePage() {
     }
   }
 
+  const statusPlain = plainStatus(statusNote);
+  const t = shellCopy(shellPrefs.lang);
+  const starters = startersForLang(shellPrefs.lang);
+
+  if (accessGate === "checking" || accessGate === "login") {
+    return (
+      <div className="grid min-h-screen place-items-center bg-neutral-100 text-sm text-neutral-500">
+        Loading…
+      </div>
+    );
+  }
+
   return (
-    <div className="flex h-screen flex-col bg-neutral-100">
+    <AppShell variant="workspace" activeProjectId={id} onPrefsChange={setShellPrefs}>
+    <div className="flex h-screen min-w-0 flex-1 flex-col bg-neutral-100">
       <header className="flex h-13 items-center gap-3 border-b border-neutral-200 bg-white px-3">
-        <button type="button" className="rounded-lg border border-neutral-200 px-2 py-1 text-sm" onClick={() => router.push("/")}>
+        <button type="button" className="rounded-lg border border-neutral-200 px-2 py-1 text-sm" onClick={() => router.push("/")} title="Home">
           ←
         </button>
-        <div className="grid h-7 w-7 place-items-center rounded-lg bg-neutral-900 text-xs font-bold text-white">R</div>
-        <div className="text-sm font-semibold">Relay</div>
         {editingTitle ? (
           <input
             ref={titleInputRef}
@@ -534,19 +636,29 @@ export default function ProjectWorkspacePage() {
             {project?.title || "…"}
           </button>
         )}
-        <span
-          className={`rounded-full px-2.5 py-1 text-xs font-semibold ${
-            statusNote === "ready"
-              ? "bg-green-50 text-green-700"
-              : statusNote === "failed" || statusNote === "cancelled"
-                ? "bg-red-50 text-red-700"
-                : statusNote === "awaiting_confirm"
-                  ? "bg-amber-50 text-amber-700"
-                  : "bg-neutral-100 text-neutral-600"
-          }`}
-        >
-          {statusNote}
-        </span>
+        <div className="min-w-0">
+          <span
+            title={statusNote}
+            className={`inline-flex rounded-full px-2.5 py-1 text-xs font-semibold ${
+              statusPlain.tone === "ready"
+                ? "bg-green-50 text-green-700"
+                : statusPlain.tone === "failed" || statusPlain.tone === "cancelled"
+                  ? "bg-red-50 text-red-700"
+                  : statusPlain.tone === "awaiting"
+                    ? "bg-amber-50 text-amber-700"
+                    : statusPlain.tone === "running"
+                      ? "bg-blue-50 text-blue-700"
+                      : "bg-neutral-100 text-neutral-600"
+            }`}
+          >
+            {statusPlain.label}
+          </span>
+          {statusPlain.next && (
+            <p className="mt-0.5 max-w-[220px] truncate text-[11px] text-neutral-500">
+              <strong className="font-semibold text-neutral-700">{t.nextStep}</strong> · {statusPlain.next}
+            </p>
+          )}
+        </div>
         <div className="flex-1" />
         {assetReady === false && (
           <span className="rounded-full bg-neutral-100 px-2.5 py-1 text-[11px] font-semibold text-neutral-600" title="Higgsfield not verified on Relay path">
@@ -557,7 +669,7 @@ export default function ProjectWorkspacePage() {
           <span className="rounded-full bg-green-50 px-2.5 py-1 text-[11px] font-semibold text-green-700">assets: ready</span>
         )}
         <button type="button" onClick={share} className="rounded-lg border border-neutral-200 bg-white px-3 py-1.5 text-sm font-semibold">
-          Share
+          {t.share}
         </button>
         <button
           type="button"
@@ -573,29 +685,67 @@ export default function ProjectWorkspacePage() {
             router.push("/");
           }}
         >
-          Delete
+          {t.delete}
         </button>
-        {(project?.status === "running" || project?.status === "awaiting_confirm") && (
+        {(project?.status === "running" ||
+          project?.status === "verifying" ||
+          project?.status === "awaiting_confirm" ||
+          String(statusNote).toLowerCase().startsWith("auto-retry")) && (
           <button
             type="button"
-            className="rounded-lg border border-neutral-200 px-3 py-1.5 text-sm font-semibold text-neutral-700"
-            onClick={() => fetch(`/api/projects/${id}/cancel`, { method: "POST" }).then(load)}
+            disabled={busy}
+            className="rounded-lg border border-neutral-200 px-3 py-1.5 text-sm font-semibold text-neutral-700 disabled:opacity-40"
+            onClick={async () => {
+              if (busy) return;
+              setBusy(true);
+              try {
+                const res = await fetch(`/api/projects/${id}/cancel`, { method: "POST" });
+                if (!res.ok) {
+                  const data = await res.json().catch(() => ({}));
+                  showToast(data.error?.message || "Cancel failed");
+                }
+                await load();
+              } finally {
+                setBusy(false);
+              }
+            }}
           >
-            Cancel
+            {t.cancel}
           </button>
         )}
         {(project?.status === "failed" || project?.status === "cancelled") && (
           <button
             type="button"
-            className="rounded-lg bg-neutral-900 px-3 py-1.5 text-sm font-semibold text-white"
-            onClick={() => fetch(`/api/projects/${id}/retry`, { method: "POST" }).then(load)}
+            disabled={busy}
+            className="rounded-lg bg-neutral-900 px-3 py-1.5 text-sm font-semibold text-white disabled:opacity-40"
+            onClick={async () => {
+              if (busy) return;
+              setBusy(true);
+              try {
+                const res = await fetch(`/api/projects/${id}/retry`, { method: "POST" });
+                if (!res.ok) {
+                  const data = await res.json().catch(() => ({}));
+                  showToast(data.error?.message || "Retry failed");
+                }
+                await load();
+              } finally {
+                setBusy(false);
+              }
+            }}
           >
-            Retry
+            {t.retry}
           </button>
         )}
       </header>
 
-      {!bootstrapped ? (
+      {loadError ? (
+        <div className="grid flex-1 place-items-center px-4 text-center">
+          <div>
+            <p className="text-sm font-semibold text-neutral-800">{loadError}</p>
+            <p className="mt-1 text-xs text-neutral-500">即將回到 Home…</p>
+          </div>
+        </div>
+      ) : !bootstrapped ? (
         <div className="flex min-h-0 flex-1 flex-col md:flex-row" aria-busy="true" aria-label="Loading project">
           <aside
             className="flex min-h-0 w-full flex-col border-b border-neutral-200 bg-neutral-50 md:w-[360px] md:shrink-0 md:border-b-0"
@@ -619,15 +769,13 @@ export default function ProjectWorkspacePage() {
           </div>
         </div>
       ) : emptyChat ? (
-        <div className="flex min-h-0 flex-1 flex-col items-center justify-center bg-[radial-gradient(ellipse_at_top,_#fafafa_0%,_#f5f5f5_55%,_#eeeeee_100%)] px-4 pb-16">
+        <div className="relay-home-hero flex min-h-0 flex-1 flex-col items-center justify-center px-4 pb-16">
           <EmptyHeroArt />
           <h1 className="mt-6 text-2xl font-semibold tracking-tight text-neutral-900">Relay</h1>
-          <p className="mt-2 max-w-md text-center text-sm text-neutral-500">
-            Describe an app to build — or pick a starter. The team decides when a message is an idea.
-          </p>
+          <p className="mt-2 max-w-md text-center text-sm text-neutral-500">{t.homeTagline}</p>
           <div className="mt-6 w-full max-w-xl">
             <StarterChips
-              starters={STARTERS}
+              starters={starters}
               selectedText={composer}
               onSelect={(fullText) => {
                 setComposer(fullText);
@@ -638,13 +786,14 @@ export default function ProjectWorkspacePage() {
               <textarea
                 ref={composerRef}
                 className="min-h-[52px] flex-1 resize-none bg-transparent p-2 text-sm outline-none"
-                placeholder="Ask the team to bring your idea to life"
+                placeholder={t.homePlaceholder}
                 value={composer}
                 onChange={(e) => setComposer(e.target.value)}
                 onKeyDown={(e) => {
                   // IME composing (pinyin etc.): Enter confirms candidate, don't send
                   if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                   if (e.key === "Enter" && !e.shiftKey) {
+                    if (!shellPrefs.enterToSend) return;
                     e.preventDefault();
                     send();
                   }
@@ -673,10 +822,20 @@ export default function ProjectWorkspacePage() {
             ))}
             {pendingConfirmId && (
               <div className="flex gap-2">
-                <button type="button" className="rounded-lg bg-neutral-900 px-3 py-1.5 text-xs font-semibold text-white" onClick={() => confirmIntent(true)}>
+                <button
+                  type="button"
+                  disabled={busy}
+                  className="rounded-lg bg-neutral-900 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-40"
+                  onClick={() => confirmIntent(true)}
+                >
                   確認以此為構想
                 </button>
-                <button type="button" className="rounded-lg border border-neutral-200 px-3 py-1.5 text-xs" onClick={() => confirmIntent(false)}>
+                <button
+                  type="button"
+                  disabled={busy}
+                  className="rounded-lg border border-neutral-200 px-3 py-1.5 text-xs disabled:opacity-40"
+                  onClick={() => confirmIntent(false)}
+                >
                   先不要
                 </button>
               </div>
@@ -710,22 +869,25 @@ export default function ProjectWorkspacePage() {
               </div>
             )}
           </div>
-          {project?.status === "ready" && (
-            <div className="flex flex-wrap gap-2 px-3 pb-2">
-              {["加上到期日與提醒", "匯出 JSON 備份", "優化 Mobile 預覽排版"].map((c) => (
-                <button
-                  key={c}
-                  type="button"
-                  className="rounded-full border border-neutral-200 bg-white px-3 py-1.5 text-xs text-neutral-700"
-                  onClick={() => {
-                    setComposer(c);
-                    composerRef.current?.focus();
-                  }}
-                >
-                  {c}
-                </button>
-              ))}
-            </div>
+          {shellPrefs.showChips && (
+            <SuggestChips
+              chips={chipsForStatus(statusNote, clarifyReady)}
+              disabled={busy}
+              onFill={(text) => {
+                setComposer(text);
+                composerRef.current?.focus();
+              }}
+              onAction={(action) => {
+                if (busy) return;
+                if (action === "confirm") void sendScopeConfirm();
+                if (action === "retry") {
+                  setBusy(true);
+                  void fetch(`/api/projects/${id}/retry`, { method: "POST" })
+                    .then(load)
+                    .finally(() => setBusy(false));
+                }
+              }}
+            />
           )}
           <div className="p-3">
             <div className="flex items-end gap-2 rounded-2xl border border-neutral-200 bg-white p-2 shadow-sm">
@@ -738,6 +900,7 @@ export default function ProjectWorkspacePage() {
                 onKeyDown={(e) => {
                   if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                   if (e.key === "Enter" && !e.shiftKey) {
+                    if (!shellPrefs.enterToSend) return;
                     e.preventDefault();
                     send();
                   }
@@ -797,7 +960,7 @@ export default function ProjectWorkspacePage() {
               <button
                 key={key}
                 type="button"
-                onClick={() => setPanel(key)}
+                onClick={() => selectPanel(key)}
                 className={`rounded-lg px-3 py-2 text-sm font-medium ${panel === key ? "bg-neutral-100 text-neutral-900" : "text-neutral-500"}`}
               >
                 {label}
@@ -924,7 +1087,17 @@ export default function ProjectWorkspacePage() {
       </div>
       )}
 
+      {toast ? (
+        <div
+          role="status"
+          className="pointer-events-none fixed bottom-6 left-1/2 z-[80] max-w-[min(90vw,420px)] -translate-x-1/2 rounded-full bg-neutral-900 px-4 py-2 text-sm text-white shadow-lg"
+        >
+          <span className="font-semibold">{toast.title}</span>
+          {toast.link ? <span className="ml-2 truncate text-neutral-300">{toast.link}</span> : null}
+        </div>
+      ) : null}
     </div>
+    </AppShell>
   );
 }
 

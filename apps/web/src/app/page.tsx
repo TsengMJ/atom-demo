@@ -1,125 +1,147 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
+import { AppShell } from "@/components/AppShell";
+import { StarterChips } from "@/components/StarterChips";
+import { EmptyHeroArt } from "@/components/EmptyHeroArt";
+import { startersForLang } from "@/lib/starters";
+import { loadShellPrefs, type ShellPreferences } from "@/lib/shell-prefs";
+import { shellCopy } from "@/lib/shell-copy";
 
-type Project = {
-  id: string;
-  title: string;
-  status: string;
-  updated_at: string;
-};
-
-export default function DashboardPage() {
+export default function HomePage() {
   const router = useRouter();
-  const [projects, setProjects] = useState<Project[]>([]);
-  const [loading, setLoading] = useState(true);
-
-  async function refresh() {
-    const res = await fetch("/api/projects");
-    const data = await res.json();
-    setProjects(data.projects || []);
-    setLoading(false);
-  }
+  const composerRef = useRef<HTMLTextAreaElement>(null);
+  const [composer, setComposer] = useState("");
+  const [creating, setCreating] = useState(false);
+  const [error, setError] = useState("");
+  const [prefs, setPrefs] = useState<ShellPreferences>(() => loadShellPrefs());
+  const t = shellCopy(prefs.lang);
+  const starters = startersForLang(prefs.lang);
 
   useEffect(() => {
-    refresh();
+    const wantFocus = () => {
+      try {
+        return new URLSearchParams(window.location.search).get("new") === "1";
+      } catch {
+        return false;
+      }
+    };
+    if (!wantFocus()) return;
+    const focus = () => composerRef.current?.focus();
+    focus();
+    const raf = requestAnimationFrame(focus);
+    const t1 = window.setTimeout(focus, 50);
+    const t2 = window.setTimeout(focus, 200);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+    };
   }, []);
 
-  async function createProject() {
-    const res = await fetch("/api/projects", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({}),
-    });
-    const data = await res.json();
-    router.push(`/projects/${data.project.id}`);
+  async function startProject() {
+    const text = composer.trim();
+    if (!text || creating) return;
+    setError("");
+    setCreating(true);
+    const ac = new AbortController();
+    const timer = window.setTimeout(() => ac.abort(), 45_000);
+    try {
+      const res = await fetch("/api/projects", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+        signal: ac.signal,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(data.error?.message || "建立專案失敗");
+        setCreating(false);
+        return;
+      }
+      const id = data.project?.id as string;
+      const msgRes = await fetch(`/api/projects/${id}/messages`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ body: text }),
+        signal: ac.signal,
+      });
+      if (!msgRes.ok) {
+        const msgData = await msgRes.json().catch(() => ({}));
+        await fetch(`/api/projects/${id}`, { method: "DELETE" }).catch(() => {});
+        setError(msgData.error?.message || "送出首則訊息失敗，請重試");
+        setCreating(false);
+        return;
+      }
+      router.push(`/projects/${id}`);
+    } catch (e) {
+      setError(e instanceof DOMException && e.name === "AbortError" ? "建立逾時，請重試" : "建立專案失敗");
+      setCreating(false);
+    } finally {
+      window.clearTimeout(timer);
+    }
   }
 
   return (
-    <main className="mx-auto max-w-4xl px-5 py-10">
-      <div className="mb-8 flex items-end justify-between gap-4">
-        <div>
-          <div className="mb-3 flex items-center gap-2">
-            <div className="grid h-7 w-7 place-items-center rounded-lg bg-neutral-900 text-xs font-bold text-white">
-              R
-            </div>
-            <span className="text-sm font-semibold tracking-tight">Relay</span>
+    <AppShell variant="home" onPrefsChange={setPrefs}>
+      {creating ? (
+        <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-4 text-center">
+          <div className="h-7 w-7 animate-spin rounded-full border-2 border-neutral-200 border-t-neutral-900" />
+          <div>
+            <strong className="block text-base text-neutral-900">{t.creating}</strong>
+            <p className="mt-1 max-w-md truncate text-sm text-neutral-500">{composer.trim() || t.creatingHint}</p>
           </div>
-          <h1 className="text-3xl font-semibold tracking-tight">Projects</h1>
-          <p className="mt-2 text-sm text-neutral-500">
-            New project → centered chat + starters. Agent decides which messages are ideas.
-          </p>
+          <div className="mt-2 w-full max-w-md rounded-2xl border border-neutral-200 bg-white p-4">
+            <div className="mb-2 h-2.5 w-3/4 animate-pulse rounded bg-neutral-100" />
+            <div className="mb-2 h-2.5 w-full animate-pulse rounded bg-neutral-100" />
+            <div className="h-2.5 w-1/2 animate-pulse rounded bg-neutral-100" />
+          </div>
         </div>
-        <button
-          type="button"
-          onClick={createProject}
-          className="rounded-xl bg-neutral-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-neutral-800"
-        >
-          New project
-        </button>
-      </div>
-
-      {loading ? (
-        <p className="text-sm text-neutral-500">Loading…</p>
       ) : (
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-          {projects.map((p) => (
-            <div
-              key={p.id}
-              className="group relative rounded-2xl border border-neutral-200 bg-white p-4 text-left shadow-sm hover:border-neutral-300"
-            >
-              <button
-                type="button"
-                onClick={() => router.push(`/projects/${p.id}`)}
-                className="w-full text-left"
-              >
-                <span
-                  className={`inline-flex rounded-full px-2 py-0.5 text-[11px] font-semibold ${
-                    p.status === "ready"
-                      ? "bg-green-50 text-green-700"
-                      : p.status === "awaiting_confirm"
-                        ? "bg-amber-50 text-amber-700"
-                        : p.status === "failed"
-                          ? "bg-red-50 text-red-700"
-                          : "bg-neutral-100 text-neutral-500"
-                  }`}
-                >
-                  {p.status}
-                </span>
-                <h3 className="mt-3 text-base font-semibold">{p.title || "Untitled"}</h3>
-                <p className="mt-1 text-xs text-neutral-500">{new Date(p.updated_at).toLocaleString()}</p>
-              </button>
-              <button
-                type="button"
-                aria-label={`Delete ${p.title || "project"}`}
-                title="Delete project"
-                className="absolute right-2 top-2 rounded-md px-2 py-1 text-xs font-medium text-neutral-400 opacity-0 hover:bg-red-50 hover:text-red-600 group-hover:opacity-100 focus:opacity-100"
-                onClick={async (e) => {
-                  e.stopPropagation();
-                  if (!confirm(`Delete “${p.title || "Untitled"}”? This cannot be undone.`)) return;
-                  const res = await fetch(`/api/projects/${p.id}`, { method: "DELETE" });
-                  if (!res.ok) {
-                    const data = await res.json().catch(() => ({}));
-                    alert(data.error?.message || "Delete failed");
-                    return;
+        <div className="relay-home-hero flex min-h-0 flex-1 flex-col items-center justify-center px-4 pb-16">
+          <EmptyHeroArt />
+          <h1 className="mt-6 text-2xl font-semibold tracking-tight text-neutral-900">Relay</h1>
+          <p className="mt-2 max-w-md text-center text-sm text-neutral-500">{t.homeTagline}</p>
+          <div className="mt-6 w-full max-w-xl">
+            <StarterChips
+              starters={starters}
+              selectedText={composer}
+              onSelect={(fullText) => {
+                setComposer(fullText);
+                composerRef.current?.focus();
+              }}
+            />
+            <div className="mt-4 flex items-end gap-2 rounded-2xl border border-neutral-200 bg-white p-2 shadow-sm">
+              <textarea
+                ref={composerRef}
+                className="min-h-[52px] flex-1 resize-none bg-transparent p-2 text-sm outline-none"
+                placeholder={t.homePlaceholder}
+                value={composer}
+                onChange={(e) => setComposer(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    if (!prefs.enterToSend) return;
+                    e.preventDefault();
+                    void startProject();
                   }
-                  await refresh();
                 }}
+              />
+              <button
+                type="button"
+                disabled={!composer.trim()}
+                onClick={() => void startProject()}
+                className="grid h-9 w-9 place-items-center rounded-full bg-neutral-900 text-white disabled:opacity-40"
               >
-                Delete
+                ↑
               </button>
             </div>
-          ))}
-          <button
-            type="button"
-            onClick={createProject}
-            className="grid min-h-[120px] place-items-center rounded-2xl border border-dashed border-neutral-300 text-sm font-semibold text-neutral-500 hover:bg-neutral-50"
-          >
-            ＋ Start with one sentence
-          </button>
+            {error && <p className="mt-2 text-center text-xs font-medium text-red-600">{error}</p>}
+            <p className="mt-2 text-center text-xs text-neutral-400">{t.enterHint}</p>
+          </div>
         </div>
       )}
-    </main>
+    </AppShell>
   );
 }

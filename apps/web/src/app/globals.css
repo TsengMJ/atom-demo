@@ -4,9 +4,15 @@
 
 :root {
   --bg: #f5f5f5;
-  --ink: #111;
+  --ink: #111111;
   --muted: #737373;
   --line: #e8e8e8;
+  --surface: #ffffff;
+  --surface-2: #fafafa;
+  --sidebar: #fafafa;
+  --primary: #111111;
+  --primary-ink: #ffffff;
+  --home-grad: radial-gradient(ellipse at top, #fafafa 0%, #f5f5f5 55%, #eeeeee 100%);
 }
 
 html,
@@ -18,4 +24,250 @@ body {
 
 body {
   font-family: Inter, ui-sans-serif, system-ui, -apple-system, sans-serif;
+}
+
+/* ── Dark theme (prototype-aligned, FR-019) ── */
+body.theme-dark {
+  --bg: #171717;
+  --ink: #f5f5f5;
+  --muted: #a3a3a3;
+  --line: #333333;
+  --surface: #262626;
+  --surface-2: #1f1f1f;
+  --sidebar: #1f1f1f;
+  --primary: #f5f5f5;
+  --primary-ink: #111111;
+  --home-grad: radial-gradient(ellipse 80% 50% at 50% 0%, #222 0%, #171717 55%, #111 100%);
+  background: var(--bg);
+  color: var(--ink);
+  color-scheme: dark;
+}
+
+body.theme-dark .bg-white {
+  background-color: var(--surface) !important;
+}
+
+body.theme-dark .bg-neutral-50,
+body.theme-dark .bg-neutral-100 {
+  background-color: var(--surface-2) !important;
+}
+
+body.theme-dark .text-neutral-900,
+body.theme-dark .text-neutral-800,
+body.theme-dark .text-neutral-700 {
+  color: #f5f5f5 !important;
+}
+
+body.theme-dark .text-neutral-600,
+body.theme-dark .text-neutral-500 {
+  color: var(--muted) !important;
+}
+
+body.theme-dark .text-neutral-400 {
+  /* Slightly brighter than muted for footer hints */
+  color: #b3b3b3 !important;
+}
+
+body.theme-dark .border-neutral-200,
+body.theme-dark .border-neutral-100,
+body.theme-dark .border-neutral-300 {
+  border-color: var(--line) !important;
+}
+
+/* Primary / inverted controls — light chip on dark, keep readable ink */
+body.theme-dark .bg-neutral-900,
+body.theme-dark .bg-neutral-800 {
+  background-color: var(--primary) !important;
+  color: var(--primary-ink) !important;
+}
+
+body.theme-dark .bg-neutral-900.text-white,
+body.theme-dark .bg-neutral-800.text-white,
+body.theme-dark .bg-neutral-900 .text-white,
+body.theme-dark .bg-neutral-800 .text-white,
+body.theme-dark button.bg-neutral-900,
+body.theme-dark a.bg-neutral-900,
+body.theme-dark .bg-neutral-900 span,
+body.theme-dark .bg-neutral-800 span {
+  color: var(--primary-ink) !important;
+}
+
+/* User chat bubble stays mid-gray, not pure invert */
+body.theme-dark .ml-auto.bg-neutral-900 {
+  background-color: #404040 !important;
+  color: #f5f5f5 !important;
+}
+
+body.theme-dark .ml-auto.bg-neutral-900 .text-white,
+body.theme-dark .ml-auto.bg-neutral-900 * {
+  color: #f5f5f5 !important;
+}
+
+/* Status / tint surfaces */
+body.theme-dark .bg-green-50 {
+  background-color: rgba(34, 197, 94, 0.15) !important;
+}
+body.theme-dark .text-green-700 {
+  color: #86efac !important;
+}
+body.theme-dark .bg-amber-50,
+body.theme-dark .bg-amber-50\/80 {
+  background-color: rgba(245, 158, 11, 0.15) !important;
+}
+body.theme-dark .text-amber-700,
+body.theme-dark .text-amber-900 {
+  color: #fcd34d !important;
+}
+body.theme-dark .border-amber-200 {
+  border-color: rgba(245, 158, 11, 0.35) !important;
+}
+body.theme-dark .bg-red-50,
+body.theme-dark .bg-red-50\/60 {
+  background-color: rgba(239, 68, 68, 0.15) !important;
+}
+body.theme-dark .text-red-600,
+body.theme-dark .text-red-700,
+body.theme-dark .text-red-800 {
+  color: #fca5a5 !important;
+}
+body.theme-dark .border-red-200,
+body.theme-dark .border-red-300 {
+  border-color: rgba(239, 68, 68, 0.35) !important;
+}
+body.theme-dark .bg-blue-50 {
+  background-color: rgba(59, 130, 246, 0.15) !important;
+}
+body.theme-dark .text-blue-700 {
+  color: #93c5fd !important;
+}
+
+/* Home / empty hero atmosphere */
+.relay-home-hero {
+  background-color: var(--bg);
+  background-image: var(--home-grad);
+}
+
+/* Hover washes */
+body.theme-dark .hover\:bg-neutral-50:hover,
+body.theme-dark .hover\:bg-neutral-100:hover,
+body.theme-dark .hover\:bg-black\/\[0\.04\]:hover {
+  background-color: rgba(255, 255, 255, 0.06) !important;
+}
+
+body.theme-dark .hover\:bg-red-50:hover {
+  background-color: rgba(239, 68, 68, 0.2) !important;
+}
+
+/* Sheet / dialog */
+body.theme-dark .relay-sheet {
+  background: var(--surface) !important;
+  box-shadow: 0 0 0 1px var(--line), 0 24px 48px rgba(0, 0, 0, 0.55) !important;
+}
+
+body.theme-dark .relay-brand-mark,
+body.theme-dark .relay-brand-mark.text-white,
+body.theme-dark .relay-avatar,
+body.theme-dark .relay-avatar.text-white {
+  background-color: var(--primary) !important;
+  color: var(--primary-ink) !important;
+}
+
+/* Rail: sidebar vs active/hover project tiles must stay distinct */
+body.theme-dark .relay-rail {
+  background-color: var(--sidebar) !important;
+}
+
+body.theme-dark .relay-rail-item-active {
+  /* Must read clearly against --sidebar (#1f1f1f) in both expanded + icon rail */
+  background-color: #3a3a3a !important;
+  box-shadow: 0 0 0 1px #666666 !important;
+}
+
+body.theme-dark .relay-rail-item:not(.relay-rail-item-active):hover {
+  background-color: rgba(255, 255, 255, 0.1) !important;
+}
+
+body.theme-dark .relay-rail-new {
+  background-color: #2c2c2c !important;
+  border-color: #555555 !important;
+}
+
+body.theme-dark .relay-rail-new:hover {
+  background-color: #383838 !important;
+}
+
+body.theme-dark .relay-rail-new-plus {
+  background-color: var(--primary) !important;
+  color: var(--primary-ink) !important;
+}
+
+/* Project cards on /projects — separate from page bg */
+body.theme-dark .relay-card {
+  background-color: #262626 !important;
+  border-color: #555555 !important;
+  box-shadow: none !important;
+}
+
+body.theme-dark .relay-card:hover {
+  border-color: #777777 !important;
+  background-color: #2e2e2e !important;
+}
+
+/* Preference toggles: ON track is light; knob must stay dark for contrast */
+body.theme-dark .relay-toggle-on {
+  background-color: var(--primary) !important;
+}
+
+body.theme-dark .relay-toggle-on .relay-toggle-knob {
+  background-color: #111111 !important;
+}
+
+body.theme-dark .relay-toggle:not(.relay-toggle-on) {
+  background-color: #525252 !important;
+}
+
+body.theme-dark .relay-toggle:not(.relay-toggle-on) .relay-toggle-knob {
+  background-color: #f5f5f5 !important;
+}
+
+/* Splitter / soft borders */
+body.theme-dark [role="separator"] {
+  background-color: var(--line) !important;
+}
+
+body.theme-dark input,
+body.theme-dark textarea,
+body.theme-dark select {
+  background-color: var(--surface-2) !important;
+  color: var(--ink) !important;
+  border-color: var(--line) !important;
+}
+
+body.theme-dark input:disabled,
+body.theme-dark select:disabled {
+  opacity: 0.7;
+}
+
+body.theme-dark .shadow-sm,
+body.theme-dark .shadow-lg,
+body.theme-dark .shadow-xl {
+  box-shadow: 0 0 0 1px var(--line) !important;
+}
+
+/* Skeleton pulses */
+body.theme-dark .animate-pulse.bg-neutral-100,
+body.theme-dark .animate-pulse.bg-neutral-200\/80,
+body.theme-dark .animate-pulse.bg-neutral-200\/60,
+body.theme-dark .animate-pulse.bg-neutral-200\/50 {
+  background-color: #333 !important;
+}
+
+body.density-compact .text-sm {
+  font-size: 0.8125rem;
+}
+
+body.density-compact textarea,
+body.density-compact input {
+  padding-top: 0.35rem;
+  padding-bottom: 0.35rem;
 }

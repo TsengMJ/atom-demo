@@ -17,6 +17,30 @@ make up          # 一次啟動 web + tunnel；若埠／服務已佔用會先停
 本機：`https://localhost:3000`（自簽憑證；`pnpm dev` 已開 HTTPS）  
 遠端：`https://atom-demo.youyusi.trade`（Tunnel；設定見 `docs/deploy-tunnel.md`）。
 
+## 003 殼層（ChatGPT 式入口＋入場閘門）
+
+見 `specs/003-relay-shell-v5/`。驗證：`specs/003-relay-shell-v5/quickstart.md`。
+
+### 入場憑證（選用）
+
+設定 `RELAY_AUTH_USERS`（JSON 陣列）後啟用登入閘門；未設定時維持本機 visitor 模式。
+
+```bash
+# .env 範例（開發明文；正式請用 passwordHash）
+RELAY_AUTH_USERS='[
+  {"id":"u_alice","username":"alice","password":"pass-a","displayName":"Alice"},
+  {"id":"u_bob","username":"bob","password":"pass-b","displayName":"Bob"},
+  {"id":"u_invite","inviteCode":"ROOT-DEMO","displayName":"Invitee"}
+]'
+# 建議一併設定
+# RELAY_AUTH_SECRET=change-me
+# RELAY_AUTH_SALT=change-me
+```
+
+- 未登入造訪 `/`、`/projects`、`/projects/[id]` → 導向 `/login`
+- Sign out → 清 session 回 `/login`
+- **Share 例外**：未登入仍可開 `/api/share/:token` 只讀預覽；**不會**因此列出他人專案列表
+
 ## 002 迭代
 
 見 `specs/002-chat-first-vitality/`（空白態＋意圖判定＋Higgsfield）。驗證步驟：`specs/002-chat-first-vitality/quickstart.md`。
@@ -51,10 +75,10 @@ make up          # 一次啟動 web + tunnel；若埠／服務已佔用會先停
 
 | 做了 | 沒做（刻意） |
 |------|-------------|
-| 無邀請碼、Confirm gate、Mike／Alex 時間軸、意圖判定 | 邀請碼／Publish／stage rail |
+| Confirm gate、Mike／Alex 時間軸、意圖判定 | Publish／stage rail |
 | 實現自動重試、Higgsfield 主路徑敘事、Preview／Code／Assets | Assets 上傳／播放必做 |
-| ChatGPT 式空白態＋4 starters、殼層空態插畫 | 多租戶帳號 |
-| Owner／Share 存取、blob Preview 隔離、IP 速率／並發上限 | 正式帳號／分散式限流 |
+| ChatGPT 式 Home／rail／設定、邀請碼或帳密入場 | 自助註冊／OAuth／SSO |
+| Owner／Share 存取、blob Preview 隔離、IP 速率／並發上限 | 正式帳號體系／分散式限流 |
 
 ## Spec
 

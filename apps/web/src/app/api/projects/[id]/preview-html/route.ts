@@ -14,8 +14,9 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
   if (!access.ok) return accessDenied(access);
 
   if (hasFrontendDist(access.project.workspace_path)) {
+    // Use index.html so relative ./assets resolve under /app/ (trailing /app/ 308-strips slash).
     return NextResponse.json(
-      { mode: "app", path: `/api/projects/${id}/app/` },
+      { mode: "app", path: `/api/projects/${id}/app/index.html` },
       { headers: { "Cache-Control": "no-store" } }
     );
   }

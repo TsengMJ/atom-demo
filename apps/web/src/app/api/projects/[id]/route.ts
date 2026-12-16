@@ -10,7 +10,7 @@ import {
 } from "@/lib/projects";
 import { getAssetPipelineReadiness } from "@/lib/asset-pipeline";
 import { STARTERS } from "@/lib/starters";
-import { assertProjectAccess, accessDenied } from "@/lib/access";
+import { assertProjectAccess, assertOwnerWrite, accessDenied } from "@/lib/access";
 import { limitExpensive } from "@/lib/rate-limit";
 
 export const runtime = "nodejs";
@@ -58,7 +58,7 @@ export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }>
   if (limited) return limited;
 
   const { id } = await ctx.params;
-  const access = assertProjectAccess(req, id);
+  const access = assertOwnerWrite(req, id);
   if (!access.ok) return accessDenied(access);
 
   try {
@@ -83,15 +83,8 @@ export async function DELETE(req: Request, ctx: { params: Promise<{ id: string }
   if (limited) return limited;
 
   const { id } = await ctx.params;
-  const access = assertProjectAccess(req, id);
+  const access = assertOwnerWrite(req, id);
   if (!access.ok) return accessDenied(access);
-  // Share links can view/edit preview; only owner (or legacy) may delete
-  if (access.via === "share") {
-    return NextResponse.json(
-      { error: { code: "forbidden", message: "Only the project owner can delete" } },
-      { status: 403 }
-    );
-  }
 
   try {
     return NextResponse.json(deleteProject(id));

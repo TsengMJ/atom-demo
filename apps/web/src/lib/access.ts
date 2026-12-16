@@ -1,5 +1,6 @@
 import { getProject, type ProjectRow } from "@/lib/projects";
 import { readVisitorId } from "@/lib/visitor";
+import { isAuthEnabled, readSessionUserId } from "@/lib/auth";
 
 export const SHARE_COOKIE = "relay_shares";
 
@@ -48,13 +49,19 @@ export function appendShareToken(existingCookieHeader: string | null, token: str
 export type AccessOk = { ok: true; project: ProjectRow; via: "owner" | "share" | "legacy" };
 export type AccessErr = { ok: false; status: number; code: string; message: string };
 
-/** Owner cookie or valid share token required for project APIs (decision 1B). */
+/** Resolve acting user id: session (auth mode) or visitor cookie (dev without RELAY_AUTH_USERS). */
+export function readActorId(req: Request): string | null {
+  if (isAuthEnabled()) return readSessionUserId(req);
+  return readVisitorId(req);
+}
+
+/** Owner session/visitor or valid share token required for project APIs. */
 export function assertProjectAccess(req: Request, projectId: string): AccessOk | AccessErr {
   const project = getProject(projectId);
   if (!project) return { ok: false, status: 404, code: "not_found", message: "Project not found" };
 
-  const visitorId = readVisitorId(req);
-  if (visitorId && project.owner_visitor_id && project.owner_visitor_id === visitorId) {
+  const actorId = readActorId(req);
+  if (actorId && project.owner_visitor_id && project.owner_visitor_id === actorId) {
     return { ok: true, project, via: "owner" };
   }
 
@@ -63,8 +70,8 @@ export function assertProjectAccess(req: Request, projectId: string): AccessOk |
     return { ok: true, project, via: "share" };
   }
 
-  // Pre-access-control projects without owner still open (local legacy data)
-  if (!project.owner_visitor_id) {
+  // Legacy open access only when auth gate is OFF (local dev without RELAY_AUTH_USERS)
+  if (!isAuthEnabled() && !project.owner_visitor_id) {
     return { ok: true, project, via: "legacy" };
   }
 
@@ -78,4 +85,19 @@ export function assertProjectAccess(req: Request, projectId: string): AccessOk |
 
 export function accessDenied(err: AccessErr) {
   return Response.json({ error: { code: err.code, message: err.message } }, { status: err.status });
+}
+
+/** Mutations require owner (or legacy); share tokens are read-only (FR-017 / US0 AS6). */
+export function assertOwnerWrite(req: Request, projectId: string): AccessOk | AccessErr {
+  const access = assertProjectAccess(req, projectId);
+  if (!access.ok) return access;
+  if (access.via === "share") {
+    return {
+      ok: false,
+      status: 403,
+      code: "forbidden",
+      message: "Share links are read-only",
+    };
+  }
+  return access;
 }

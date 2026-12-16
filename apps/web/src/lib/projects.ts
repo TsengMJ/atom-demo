@@ -7,13 +7,16 @@ import { publish } from "./sse";
 import {
   buildScopeFromIdea,
   buildScopeFromConversation,
-  classifyIdeaIntent,
+  buildMockAgentIntent,
+  classifyIdeaIntentFast,
+  intentAgentPrompt,
   isScopeConfirmPhrase,
-  buildMockAgentClarify,
   mockImplementWorkspace,
   parseClarifyAgentJson,
+  parseIntentAgentJson,
   stackPolicyForPrompt,
   resolveProductStack,
+  type IdeaIntentResult,
   type ScopeSummary,
 } from "@relay/harness";
 import { runWithRetry, executeCursorCliAttempt, type RunnerEvent } from "@relay/cursor-runner";
@@ -528,14 +531,56 @@ export function postMessage(projectId: string, text: string, idempotencyKey?: st
   }
 
   const pendingAmbiguous = findPendingAmbiguousMessage(projectId);
-  const intent = classifyIdeaIntent({
+  const intentInput = {
     text: trimmed,
     hasIdea: Boolean(project.idea?.trim()),
     status: project.status,
     hasPendingAmbiguous: Boolean(pendingAmbiguous),
-  });
+  };
 
-  // For idea path, claim busy/idempotency before persisting user message (C3)
+  // Structural fast-path only (greetings / filler / explicit confirm) — no product regex
+  const fast = classifyIdeaIntentFast(intentInput);
+  if (fast) {
+    return applyIntentDecision(projectId, trimmed, fast, pendingAmbiguous, idempotencyKey);
+  }
+
+  const active = loadDb().runs.find(
+    (r) => r.project_id === projectId && ["queued", "running"].includes(r.status)
+  );
+  if (active) {
+    throw Object.assign(new Error("A run is already in progress"), { code: "busy" });
+  }
+
+  const userMessageId = insertMessage(projectId, "user", trimmed, {
+    type: "intent",
+    result: "pending",
+    reason: "agent_classifying",
+  });
+  const progressMsgId = insertMessage(projectId, "mike", "…", {
+    type: "intent",
+    stage: "agent_running",
+    live: true,
+    steps: [{ text: "判斷這是閒聊還是要做產品…" }],
+    processed: 1,
+  });
+  void runIntentClassify(projectId, intentInput, userMessageId, progressMsgId, pendingAmbiguous?.id, idempotencyKey);
+  return {
+    messageId: userMessageId,
+    intent: "classifying" as const,
+    runId: null,
+    awaitingConfirm: false,
+    classifying: true,
+  };
+}
+
+function applyIntentDecision(
+  projectId: string,
+  trimmed: string,
+  intent: IdeaIntentResult,
+  pendingAmbiguous: ChatMessage | undefined,
+  idempotencyKey?: string,
+  existingUserMessageId?: string
+) {
   if (intent.result === "idea") {
     const active = loadDb().runs.find(
       (r) => r.project_id === projectId && ["queued", "running"].includes(r.status)
@@ -545,11 +590,19 @@ export function postMessage(projectId: string, text: string, idempotencyKey?: st
     }
   }
 
-  const userMessageId = insertMessage(projectId, "user", trimmed, {
-    type: "intent",
-    result: intent.result,
-    reason: intent.reason,
-  });
+  const userMessageId =
+    existingUserMessageId ||
+    insertMessage(projectId, "user", trimmed, {
+      type: "intent",
+      result: intent.result,
+      reason: intent.reason,
+    });
+
+  if (existingUserMessageId) {
+    updateMessage(existingUserMessageId, {
+      activity: { type: "intent", result: intent.result, reason: intent.reason },
+    });
+  }
 
   if (intent.result === "non_idea" || intent.result === "ambiguous") {
     insertMessage(projectId, intent.replyPersona, intent.replyBody, {
@@ -586,6 +639,124 @@ export function postMessage(projectId: string, text: string, idempotencyKey?: st
     ideaText = pendingAmbiguous.body;
   }
   return beginIdeaRun(projectId, ideaText, userMessageId, idempotencyKey);
+}
+
+/** Agent (or mock) decides idea vs ambiguous vs non_idea — no 简繁 verb regex. */
+async function runIntentClassify(
+  projectId: string,
+  intentInput: {
+    text: string;
+    hasIdea: boolean;
+    status?: string;
+    hasPendingAmbiguous?: boolean;
+  },
+  userMessageId: string,
+  progressMsgId: string,
+  pendingAmbiguousId: string | undefined,
+  idempotencyKey?: string
+) {
+  const project = getProject(projectId);
+  if (!project) return;
+
+  const intentPath = path.join(project.workspace_path, "intent.json");
+  let intent: IdeaIntentResult | null = null;
+  let via: "cursor" | "mock" | "error" = "cursor";
+
+  try {
+    if (config.mockCursor) {
+      via = "mock";
+      intent = buildMockAgentIntent(intentInput);
+      try {
+        fs.writeFileSync(intentPath, JSON.stringify(intent, null, 2), "utf8");
+      } catch {
+        /* ignore */
+      }
+    } else {
+      const result = await executeCursorCliAttempt(
+        {
+          runId: `intent:${userMessageId}`,
+          projectId,
+          workspacePath: project.workspace_path,
+          prompt: intentAgentPrompt(intentInput),
+          attemptNo: 1,
+          heartbeatTimeoutMs: Math.min(config.heartbeatTimeoutMs, 60_000),
+          hardTimeoutMs: Math.min(config.hardTimeoutMs, 90_000),
+        },
+        (e) => publish(projectId, "activity", e),
+        new AbortController().signal
+      );
+      if (!result.ok) throw new Error(result.message);
+      via = "cursor";
+      const raw = fs.existsSync(intentPath) ? fs.readFileSync(intentPath, "utf8") : "";
+      intent = parseIntentAgentJson(raw);
+      if (!intent) {
+        // Prefer starting clarify over blocking — agent can ask once more there
+        intent = buildMockAgentIntent(intentInput);
+        via = "error";
+      }
+    }
+  } catch (e) {
+    via = "error";
+    intent = buildMockAgentIntent(intentInput);
+    insertMessage(
+      projectId,
+      "system",
+      `意圖判斷 agent 未完成（${e instanceof Error ? e.message : String(e)}），改以語意後備判定。`,
+      { type: "intent", stage: "fallback", via }
+    );
+  }
+
+  if (!intent) intent = buildMockAgentIntent(intentInput);
+
+  // Replace progress bubble with final guide or remove before beginIdeaRun
+  if (intent.result === "idea") {
+    updateMessage(progressMsgId, {
+      body: "好，我當成要做產品來對齊範圍。",
+      activity: {
+        type: "intent",
+        result: "idea",
+        reason: intent.reason,
+        via,
+        live: false,
+      },
+    });
+  } else {
+    updateMessage(progressMsgId, {
+      body: intent.replyBody,
+      activity: {
+        type: "intent",
+        result: intent.result,
+        reason: intent.reason,
+        via,
+        guide: true,
+        live: false,
+        pendingConfirmMessageId: intent.result === "ambiguous" ? userMessageId : undefined,
+      },
+    });
+  }
+
+  updateMessage(userMessageId, {
+    activity: { type: "intent", result: intent.result, reason: intent.reason, via },
+  });
+  publish(projectId, "message", { id: userMessageId, stage: "intent_done", result: intent.result });
+
+  const pendingAmbiguous = pendingAmbiguousId
+    ? listMessages(projectId).find((m) => m.id === pendingAmbiguousId)
+    : findPendingAmbiguousMessage(projectId);
+
+  if (intent.result === "idea") {
+    try {
+      beginIdeaRun(projectId, intentInput.text.trim(), userMessageId, idempotencyKey);
+    } catch (e) {
+      insertMessage(projectId, "system", e instanceof Error ? e.message : String(e), {
+        type: "intent",
+        result: "error",
+      });
+    }
+  } else if (intent.result === "ambiguous" || intent.result === "non_idea") {
+    // Progress message already carries the guide; keep pendingAmbiguous linkage on user msg
+    void pendingAmbiguous;
+  }
 }
 
 /** Confirm an ambiguous message as the project idea (contracts/http-api). */
@@ -852,48 +1023,39 @@ async function runClarifyFollowUp(
     .find((m) => m.role === "mike" && m.id !== progressMsgId)?.body;
 
   let message = "";
-  let via: "cursor" | "mock_agent" = "mock_agent";
+  let via: "cursor" | "error" = "cursor";
 
   try {
-    if (config.mockCursor) {
-      pushStep("吸收補充並改寫回覆…");
-      flushProgress(true);
-      await sleep(280);
-      // Mock only — real path uses Cursor. Keep freeform, not the old ACK template.
-      const note = userNote.trim().replace(/\s+/g, " ");
-      message = `可以，這點我知道了。接下來會照這個方向做。\n\n若你還想改「${note.slice(0, 60)}${note.length > 60 ? "…" : ""}」以外的地方再說一聲；沒有的話回「確認開始建置」即可。`;
-      fs.writeFileSync(replyPath, JSON.stringify({ message }, null, 2), "utf8");
-      via = "mock_agent";
-    } else {
-      const result = await executeCursorCliAttempt(
-        {
-          runId: `${runId || "clarify"}:followup`,
-          projectId,
-          workspacePath: project.workspace_path,
-          prompt: clarifyFollowUpPrompt(idea, userNote, priorMike),
-          attemptNo: 1,
-          heartbeatTimeoutMs: Math.min(config.heartbeatTimeoutMs, 90_000),
-          hardTimeoutMs: Math.min(config.hardTimeoutMs, 120_000),
-        },
-        (e) => {
-          publish(projectId, "activity", e);
-          if (e.type === "log") {
-            const humans = humanizeAgentOutput(e.line || "");
-            if (humans.length) for (const h of humans) pushStep(h);
-            else if (e.line?.trim() && !e.line.trim().startsWith("{")) pushStep(e.line.trim().slice(0, 240));
-          }
-        },
-        new AbortController().signal
-      );
-      if (!result.ok) throw new Error(result.message);
-      via = "cursor";
-      const raw = fs.existsSync(replyPath) ? fs.readFileSync(replyPath, "utf8") : "";
-      const parsed = parseClarifyAgentJson(raw);
-      if (parsed?.message) message = String(parsed.message).replace(/\\n/g, "\n");
-    }
+    // Always real Cursor agent — no mock / canned ACK templates
+    const result = await executeCursorCliAttempt(
+      {
+        runId: `${runId || "clarify"}:followup`,
+        projectId,
+        workspacePath: project.workspace_path,
+        prompt: clarifyFollowUpPrompt(idea, userNote, priorMike),
+        attemptNo: 1,
+        heartbeatTimeoutMs: Math.min(config.heartbeatTimeoutMs, 90_000),
+        hardTimeoutMs: Math.min(config.hardTimeoutMs, 120_000),
+      },
+      (e) => {
+        publish(projectId, "activity", e);
+        if (e.type === "log") {
+          const humans = humanizeAgentOutput(e.line || "");
+          if (humans.length) for (const h of humans) pushStep(h);
+          else if (e.line?.trim() && !e.line.trim().startsWith("{")) pushStep(e.line.trim().slice(0, 240));
+        }
+      },
+      new AbortController().signal
+    );
+    if (!result.ok) throw new Error(result.message);
+    via = "cursor";
+    const raw = fs.existsSync(replyPath) ? fs.readFileSync(replyPath, "utf8") : "";
+    const parsed = parseClarifyAgentJson(raw);
+    if (parsed?.message) message = String(parsed.message).replace(/\\n/g, "\n");
   } catch (e) {
-    message = `收到。我先依你的補充調整方向（${e instanceof Error ? e.message : "agent 未完成"}）。還有要補的直接說，或回「確認開始建置」。`;
-    via = "mock_agent";
+    const detail = e instanceof Error ? e.message : String(e);
+    message = `對齊回覆失敗（真實 agent 未完成）：${detail}\n\n請再送一次補充，或換句話說你的需求。`;
+    via = "error";
   }
 
   if (flushTimer) {
@@ -906,7 +1068,7 @@ async function runClarifyFollowUp(
   message = resolveAgentReplyText(
     message,
     steps,
-    "收到，我已把這點納入。還有要補的直接說；差不多了就回「確認開始建置」。"
+    "對齊 agent 沒有寫出可用回覆。請再送一次，或直接說明你要改的點。"
   );
 
   if (getProject(projectId)?.status !== "awaiting_confirm") return;
@@ -935,7 +1097,7 @@ async function runClarifyPass(projectId: string, runId: string, idea: string, pr
   let message = "";
   let draftBuild: string[] | undefined;
   let draftSkip: string[] | undefined;
-  let via: "cursor" | "mock_agent" = "mock_agent";
+  let via: "cursor" | "error" = "cursor";
 
   const steps: { text: string }[] = [{ text: "啟動對齊 agent…" }];
   let dirty = false;
@@ -991,53 +1153,36 @@ async function runClarifyPass(projectId: string, runId: string, idea: string, pr
   };
 
   try {
-    if (config.mockCursor) {
-      pushStep("讀取構想與關鍵名詞…");
-      flushProgress(true);
-      await sleep(350);
-      pushStep("整理對齊問題草稿…");
-      flushProgress(true);
-      await sleep(350);
-      const payload = buildMockAgentClarify(idea);
-      fs.writeFileSync(clarifyPath, JSON.stringify(payload, null, 2), "utf8");
-      pushStep("寫入 clarify.json");
-      flushProgress(true);
-      await sleep(200);
-      via = "mock_agent";
-    } else {
-      const result = await executeCursorCliAttempt(
-        {
-          runId: `${runId}:clarify`,
-          projectId,
-          workspacePath: project.workspace_path,
-          prompt: clarifyAgentPrompt(idea),
-          attemptNo: 1,
-          heartbeatTimeoutMs: Math.min(config.heartbeatTimeoutMs, 90_000),
-          hardTimeoutMs: Math.min(config.hardTimeoutMs, 180_000),
-        },
-        onCursorEvent,
-        new AbortController().signal
-      );
-      if (!result.ok) throw new Error(result.message);
-      via = "cursor";
-    }
+    // Always real Cursor agent — never synthesize clarify from templates
+    const result = await executeCursorCliAttempt(
+      {
+        runId: `${runId}:clarify`,
+        projectId,
+        workspacePath: project.workspace_path,
+        prompt: clarifyAgentPrompt(idea),
+        attemptNo: 1,
+        heartbeatTimeoutMs: Math.min(config.heartbeatTimeoutMs, 90_000),
+        hardTimeoutMs: Math.min(config.hardTimeoutMs, 180_000),
+      },
+      onCursorEvent,
+      new AbortController().signal
+    );
+    if (!result.ok) throw new Error(result.message);
+    via = "cursor";
 
     const raw = fs.existsSync(clarifyPath) ? fs.readFileSync(clarifyPath, "utf8") : "";
-    const parsed = parseClarifyAgentJson(raw) || (config.mockCursor ? buildMockAgentClarify(idea) : null);
+    const parsed = parseClarifyAgentJson(raw);
     if (parsed?.message) message = String(parsed.message).replace(/\\n/g, "\n");
     if (parsed?.draftBuild?.length) draftBuild = parsed.draftBuild;
     if (parsed?.draftSkip?.length) draftSkip = parsed.draftSkip;
   } catch (e) {
-    const fallback = buildMockAgentClarify(idea);
-    fs.writeFileSync(clarifyPath, JSON.stringify(fallback, null, 2), "utf8");
-    message = fallback.message;
-    draftBuild = fallback.draftBuild;
-    draftSkip = fallback.draftSkip;
-    via = "mock_agent";
+    const detail = e instanceof Error ? e.message : String(e);
+    via = "error";
+    message = `對齊失敗：真實 agent 未完成（${detail}）。\n\n請確認本機 \`agent\` CLI 可用後再重試，或重新送出構想。`;
     insertMessage(
       projectId,
       "system",
-      `對齊步驟未完成（${e instanceof Error ? e.message : String(e)}），已用後備方式產出問題。`,
+      `對齊步驟未完成（${detail}）。未使用任何 mock／模板回覆。`,
       { type: "clarify", stage: "fallback" },
       runId
     );
@@ -1051,10 +1196,12 @@ async function runClarifyPass(projectId: string, runId: string, idea: string, pr
   dirty = false;
 
   if (!message.trim()) {
-    const fallback = buildMockAgentClarify(idea);
-    draftBuild = draftBuild || fallback.draftBuild;
-    draftSkip = draftSkip || fallback.draftSkip;
-    message = resolveAgentReplyText(fallback.message, steps, fallback.message);
+    via = "error";
+    message = resolveAgentReplyText(
+      "",
+      steps,
+      "對齊 agent 沒有寫出 clarify.json／可用回覆。請重試構想，勿當成已對齊完成。"
+    );
   } else {
     message = resolveAgentReplyText(message, steps, message);
   }
@@ -1465,15 +1612,15 @@ async function implementWithCursor(projectId: string, runId: string) {
     }
 
     if (result.ok) {
+      if (isRunCancelled(runId)) return;
+      // Keep run=running until Vite build + project ready (avoid project/run status desync)
       withDb((db) => {
         const r = db.runs.find((x) => x.id === runId);
         if (!r || r.status === "cancelled") return;
-        r.status = "succeeded";
-        r.current_stage = "done";
-        r.finished_at = now();
+        r.current_stage = "polish";
       });
-      if (isRunCancelled(runId)) return;
-      // After real Cursor success, ensure preview shell + register any assets/ files (A7)
+      publish(projectId, "run_status", { runId, status: "running", stage: "polish" });
+      // After Cursor success, register any assets/ files (A7)
       const proj = getProject(projectId)!;
       const assetsDir = path.join(proj.workspace_path, "assets");
       if (fs.existsSync(assetsDir)) {
@@ -1513,6 +1660,14 @@ async function implementWithCursor(projectId: string, runId: string) {
         setPreviewData(projectId, buildPreviewSeed(proj));
         pushStep("frontend/dist 就緒");
       }
+      if (isRunCancelled(runId)) return;
+      withDb((db) => {
+        const r = db.runs.find((x) => x.id === runId);
+        if (!r || r.status === "cancelled") return;
+        r.status = "succeeded";
+        r.current_stage = "done";
+        r.finished_at = now();
+      });
       updateProject(projectId, { status: "ready" });
       if (flushTimer) {
         clearTimeout(flushTimer);
