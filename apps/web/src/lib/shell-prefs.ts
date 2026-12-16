@@ -80,6 +80,7 @@ export function applyTheme(theme: ShellTheme): void {
     dark = window.matchMedia("(prefers-color-scheme: dark)").matches;
   }
   document.body.classList.toggle("theme-dark", dark);
+  document.documentElement.classList.toggle("theme-dark", dark);
   document.documentElement.style.colorScheme = dark ? "dark" : "light";
   document.documentElement.dataset.theme = dark ? "dark" : "light";
 }

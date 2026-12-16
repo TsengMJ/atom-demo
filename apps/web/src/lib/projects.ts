@@ -19,13 +19,67 @@ import {
   type IdeaIntentResult,
   type ScopeSummary,
 } from "@relay/harness";
-import { runWithRetry, executeCursorCliAttempt, type RunnerEvent } from "@relay/cursor-runner";
-import { generateImage } from "@relay/asset-gen";
+import {
+  runWithRetry,
+  executeCursorCliAttempt,
+  type RunnerEvent,
+  type StartAttemptInput,
+} from "@relay/cursor-runner";
+import { generateHiggsfieldImage, generateImage } from "@relay/asset-gen";
 import { loadDb, withDb, type Project, type ChatMessage, type Asset } from "./store";
 import { assertInsideWorkspace, safeBasename } from "./paths";
 import { getAssetPipelineReadiness } from "./asset-pipeline";
 import { clientIp, tryAcquireRunSlot } from "./rate-limit";
-import { buildFrontendApp, hasFrontendDist } from "./frontend-build";
+import { buildFrontendApp, hasFrontendDist, hasWorkspaceProduct } from "./frontend-build";
+import { startLivePreviewBuilder } from "./live-preview";
+import {
+  ensureProjectCursorChat,
+  writeRelayAgentContext,
+  rotateProjectCursorChat,
+  newSessionBootstrapPrompt,
+  isCursorSessionDeadError,
+  updateProjectCursorChat,
+} from "./cursor-session";
+
+function bindCursorSessionEvents(projectId: string, onEvent: (e: RunnerEvent) => void) {
+  return (e: RunnerEvent) => {
+    if (e.type === "session" && e.chatId) updateProjectCursorChat(projectId, e.chatId);
+    onEvent(e);
+  };
+}
+
+/** Run one Cursor CLI attempt bound to the project session; rotate + bootstrap if resume is dead. */
+async function runProjectCursorAttempt(
+  projectId: string,
+  input: Omit<StartAttemptInput, "chatId"> & { chatId?: string | null },
+  onEvent: (e: RunnerEvent) => void,
+  signal: AbortSignal
+) {
+  writeRelayAgentContext(projectId);
+  // Always prefer the project-bound id in the store (survives mid-run rotation).
+  await ensureProjectCursorChat(projectId);
+  let chatId =
+    getProject(projectId)?.cursor_chat_id?.trim() || input.chatId?.trim() || (await ensureProjectCursorChat(projectId));
+  const wrapped = bindCursorSessionEvents(projectId, onEvent);
+  let result = await executeCursorCliAttempt({ ...input, chatId }, wrapped, signal);
+  if (!result.ok && isCursorSessionDeadError(result.message) && !signal.aborted) {
+    onEvent({ type: "log", line: "Cursor session 無法接續，改開新 session…" });
+    const { previousId, chatId: neu } = await rotateProjectCursorChat(projectId, {
+      reason: result.message,
+    });
+    writeRelayAgentContext(projectId);
+    result = await executeCursorCliAttempt(
+      {
+        ...input,
+        chatId: neu,
+        prompt: newSessionBootstrapPrompt(projectId, input.prompt, previousId),
+      },
+      wrapped,
+      signal
+    );
+  }
+  return result;
+}
 
 /** Optional request context for concurrency limits when confirming via chat */
 let lastRequestForLimits: Request | null = null;
@@ -35,8 +89,8 @@ export function setMessageRequestContext(req: Request | null) {
 
 export type ProjectRow = Project;
 
-/** Visitor-safe project DTO (no absolute paths). */
-export type PublicProject = Omit<Project, "workspace_path">;
+/** Visitor-safe project DTO (no absolute paths / Cursor session ids). */
+export type PublicProject = Omit<Project, "workspace_path" | "cursor_chat_id">;
 
 export type PublicAsset = Omit<Asset, "path"> & { relativePath: string };
 
@@ -48,7 +102,7 @@ function now() {
 }
 
 export function toPublicProject(p: Project): PublicProject {
-  const { workspace_path: _, ...rest } = p;
+  const { workspace_path: _w, cursor_chat_id: _c, ...rest } = p;
   return rest;
 }
 
@@ -207,6 +261,59 @@ function updateMessage(
       body,
       activity: patch.activity,
       activity_json,
+    });
+  }
+}
+
+/**
+ * Close stuck "進行中" implement bubbles (retries leave multiple live:true messages).
+ * Call on attempt boundary / fail / cancel / success.
+ */
+function finalizeLiveImplementMessages(
+  projectId: string,
+  runId: string,
+  opts: {
+    stage: "done" | "failed" | "cancelled" | "superseded";
+    body?: string;
+    excludeMessageId?: string | null;
+  }
+) {
+  const msgs = listMessages(projectId).filter((m) => {
+    if (opts.excludeMessageId && m.id === opts.excludeMessageId) return false;
+    if (runId && m.run_id && m.run_id !== runId) return false;
+    try {
+      const a = m.activity_json ? JSON.parse(m.activity_json) : null;
+      return a?.type === "implement" && a?.live === true;
+    } catch {
+      return false;
+    }
+  });
+  for (const m of msgs) {
+    let prev: Record<string, unknown> = {};
+    try {
+      prev = m.activity_json ? JSON.parse(m.activity_json) : {};
+    } catch {
+      prev = {};
+    }
+    const steps = Array.isArray(prev.steps) ? prev.steps : [];
+    updateMessage(m.id, {
+      body:
+        opts.body ??
+        (opts.stage === "superseded"
+          ? "這次嘗試已結束，改由後續重試接續。"
+          : opts.stage === "cancelled"
+            ? "實作已取消。"
+            : opts.stage === "failed"
+              ? "這次實作未完成。"
+              : m.body),
+      activity: {
+        ...prev,
+        type: "implement",
+        stage: opts.stage,
+        live: false,
+        steps,
+        processed: steps.length || prev.processed || 0,
+      },
     });
   }
 }
@@ -515,8 +622,8 @@ export function postMessage(projectId: string, text: string, idempotencyKey?: st
         type: "clarify",
         stage: "agent_running",
         live: true,
-        steps: [{ text: "整理你的補充…" }],
-        processed: 1,
+        steps: [],
+        processed: 0,
       },
       run?.id
     );
@@ -551,17 +658,30 @@ export function postMessage(projectId: string, text: string, idempotencyKey?: st
     throw Object.assign(new Error("A run is already in progress"), { code: "busy" });
   }
 
+  // Default: instant semantic classify. Cursor is reserved for clarify/implement —
+  // spawning agent here made the first message hang on "1 step" with almost no UI stream.
+  if (!config.intentAgent || config.mockCursor) {
+    return applyIntentDecision(
+      projectId,
+      trimmed,
+      buildMockAgentIntent(intentInput),
+      pendingAmbiguous,
+      idempotencyKey
+    );
+  }
+
   const userMessageId = insertMessage(projectId, "user", trimmed, {
     type: "intent",
     result: "pending",
     reason: "agent_classifying",
   });
+  // No user-facing judgment copy — UI shows a neutral live spinner until agent finishes
   const progressMsgId = insertMessage(projectId, "mike", "…", {
     type: "intent",
     stage: "agent_running",
     live: true,
-    steps: [{ text: "判斷這是閒聊還是要做產品…" }],
-    processed: 1,
+    steps: [],
+    processed: 0,
   });
   void runIntentClassify(projectId, intentInput, userMessageId, progressMsgId, pendingAmbiguous?.id, idempotencyKey);
   return {
@@ -641,7 +761,10 @@ function applyIntentDecision(
   return beginIdeaRun(projectId, ideaText, userMessageId, idempotencyKey);
 }
 
-/** Agent (or mock) decides idea vs ambiguous vs non_idea — no 简繁 verb regex. */
+/**
+ * Optional Cursor intent classify (RELAY_INTENT_AGENT=1 only).
+ * Streams agent logs into the progress bubble — default path no longer uses this.
+ */
 async function runIntentClassify(
   projectId: string,
   intentInput: {
@@ -661,39 +784,69 @@ async function runIntentClassify(
   const intentPath = path.join(project.workspace_path, "intent.json");
   let intent: IdeaIntentResult | null = null;
   let via: "cursor" | "mock" | "error" = "cursor";
+  const steps: { text: string }[] = [];
+  let dirty = false;
+  let flushTimer: ReturnType<typeof setTimeout> | null = null;
+  let finished = false;
+
+  const flushProgress = () => {
+    if (finished || !dirty) return;
+    dirty = false;
+    updateMessage(progressMsgId, {
+      body: steps.length ? `…（${steps.length}）` : "…",
+      activity: {
+        type: "intent",
+        stage: "agent_running",
+        live: true,
+        steps: steps.map((s) => ({ text: s.text })),
+        processed: steps.length,
+      },
+    });
+  };
+  const pushStep = (text: string) => {
+    if (finished) return;
+    if (appendLiveStep(steps, text)) {
+      dirty = true;
+      if (flushTimer) return;
+      flushTimer = setTimeout(() => {
+        flushTimer = null;
+        flushProgress();
+      }, 280);
+    }
+  };
 
   try {
-    if (config.mockCursor) {
-      via = "mock";
+    const result = await runProjectCursorAttempt(
+      projectId,
+      {
+        runId: `intent:${userMessageId}`,
+        projectId,
+        workspacePath: project.workspace_path,
+        prompt: intentAgentPrompt(intentInput),
+        attemptNo: 1,
+        heartbeatTimeoutMs: Math.min(config.heartbeatTimeoutMs, 60_000),
+        hardTimeoutMs: Math.min(config.hardTimeoutMs, 90_000),
+      },
+      (e) => {
+        publish(projectId, "activity", e);
+        if (e.type === "log") {
+          const humans = humanizeAgentOutput(e.line || "");
+          if (humans.length) for (const h of humans) pushStep(h);
+          else if (e.line?.trim() && !e.line.trim().startsWith("{")) pushStep(e.line.trim().slice(0, 240));
+        } else if (e.type === "attempt_started") {
+          pushStep("開始判斷…");
+        }
+      },
+      new AbortController().signal
+    );
+    if (!result.ok) throw new Error(result.message);
+    via = "cursor";
+    const raw = fs.existsSync(intentPath) ? fs.readFileSync(intentPath, "utf8") : "";
+    intent = parseIntentAgentJson(raw);
+    if (!intent) {
+      // Prefer starting clarify over blocking — agent can ask once more there
       intent = buildMockAgentIntent(intentInput);
-      try {
-        fs.writeFileSync(intentPath, JSON.stringify(intent, null, 2), "utf8");
-      } catch {
-        /* ignore */
-      }
-    } else {
-      const result = await executeCursorCliAttempt(
-        {
-          runId: `intent:${userMessageId}`,
-          projectId,
-          workspacePath: project.workspace_path,
-          prompt: intentAgentPrompt(intentInput),
-          attemptNo: 1,
-          heartbeatTimeoutMs: Math.min(config.heartbeatTimeoutMs, 60_000),
-          hardTimeoutMs: Math.min(config.hardTimeoutMs, 90_000),
-        },
-        (e) => publish(projectId, "activity", e),
-        new AbortController().signal
-      );
-      if (!result.ok) throw new Error(result.message);
-      via = "cursor";
-      const raw = fs.existsSync(intentPath) ? fs.readFileSync(intentPath, "utf8") : "";
-      intent = parseIntentAgentJson(raw);
-      if (!intent) {
-        // Prefer starting clarify over blocking — agent can ask once more there
-        intent = buildMockAgentIntent(intentInput);
-        via = "error";
-      }
+      via = "error";
     }
   } catch (e) {
     via = "error";
@@ -704,6 +857,12 @@ async function runIntentClassify(
       `意圖判斷 agent 未完成（${e instanceof Error ? e.message : String(e)}），改以語意後備判定。`,
       { type: "intent", stage: "fallback", via }
     );
+  }
+
+  finished = true;
+  if (flushTimer) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
   }
 
   if (!intent) intent = buildMockAgentIntent(intentInput);
@@ -795,6 +954,34 @@ function beginIdeaRun(
   idempotencyKey?: string
 ) {
   const project = getProject(projectId)!;
+  // Failed/cancelled with real code → resume build instead of Mike re-asking from zero
+  if (
+    (project.status === "failed" || project.status === "cancelled") &&
+    hasWorkspaceProduct(project.workspace_path)
+  ) {
+    withDb((db) => {
+      const p = db.projects.find((x) => x.id === projectId);
+      if (p && ideaText.trim()) {
+        // Keep original idea base; append note only if user added new text
+        const base = ideaBaseFromProject(p);
+        if (ideaText.trim() !== base && !p.idea.includes(ideaText.trim())) {
+          p.idea = `${p.idea || base}\n[客製] ${ideaText.trim()}`.trim();
+          p.updated_at = now();
+        }
+      }
+      const um = db.chat_messages.find((m) => m.id === userMessageId);
+      if (um) um.run_id = um.run_id || undefined;
+    });
+    const resumed = resumeImplement(projectId);
+    return {
+      messageId: userMessageId,
+      intent: "idea" as const,
+      runId: resumed.runId,
+      awaitingConfirm: false,
+      resumed: true,
+    };
+  }
+
   const trigger: "initial" | "iterate" = project.idea?.trim() ? "iterate" : "initial";
   const key =
     idempotencyKey?.trim() ||
@@ -908,17 +1095,17 @@ function finishDecompose(projectId: string, runId: string, idea: string) {
   const draft = buildScopeFromIdea(idea);
   writeScopeFile(project, draft);
 
-  // Live bubble — Cursor stream updates this message via SSE
+  // Live bubble — Cursor stream fills steps; avoid internal jargon in the initial frame
   const progressMsgId = insertMessage(
     projectId,
     "mike",
-    "正在理解你的構想，接著會在對話裡提出對齊問題…",
+    "…",
     {
       type: "clarify",
       stage: "agent_running",
       live: true,
-      steps: [{ text: "啟動對齊 agent…" }],
-      processed: 1,
+      steps: [],
+      processed: 0,
     },
     runId
   );
@@ -929,12 +1116,13 @@ function finishDecompose(projectId: string, runId: string, idea: string) {
   return { runId, awaitingConfirm: true, clarifying: true };
 }
 
-function clarifyAgentPrompt(idea: string): string {
+function clarifyAgentPrompt(idea: string, resumeHint?: string): string {
   return `You are Mike (team lead) on Relay. The user idea is:
 """
 ${idea}
 """
 This may come from free typing OR a starter chip — treat both the same.
+${resumeHint || ""}
 
 ${stackPolicyForPrompt(idea)}
 
@@ -984,7 +1172,7 @@ async function runClarifyFollowUp(
 
   const idea = ideaBaseFromProject(project);
   const replyPath = path.join(project.workspace_path, "clarify-reply.json");
-  const steps: { text: string }[] = [{ text: "整理你的補充…" }];
+  const steps: { text: string }[] = [];
   let dirty = false;
   let flushTimer: ReturnType<typeof setTimeout> | null = null;
   let finished = false;
@@ -1027,7 +1215,8 @@ async function runClarifyFollowUp(
 
   try {
     // Always real Cursor agent — no mock / canned ACK templates
-    const result = await executeCursorCliAttempt(
+    const result = await runProjectCursorAttempt(
+      projectId,
       {
         runId: `${runId || "clarify"}:followup`,
         projectId,
@@ -1099,7 +1288,7 @@ async function runClarifyPass(projectId: string, runId: string, idea: string, pr
   let draftSkip: string[] | undefined;
   let via: "cursor" | "error" = "cursor";
 
-  const steps: { text: string }[] = [{ text: "啟動對齊 agent…" }];
+  const steps: { text: string }[] = [];
   let dirty = false;
   let flushTimer: ReturnType<typeof setTimeout> | null = null;
   let finished = false;
@@ -1109,7 +1298,7 @@ async function runClarifyPass(projectId: string, runId: string, idea: string, pr
     if (!force && !dirty) return;
     dirty = false;
     updateMessage(progressMsgId, {
-      body: `正在理解構想…（${steps.length} steps）`,
+      body: steps.length ? `…（${steps.length}）` : "…",
       activity: {
         type: "clarify",
         stage: "agent_running",
@@ -1154,12 +1343,18 @@ async function runClarifyPass(projectId: string, runId: string, idea: string, pr
 
   try {
     // Always real Cursor agent — never synthesize clarify from templates
-    const result = await executeCursorCliAttempt(
+    const result = await runProjectCursorAttempt(
+      projectId,
       {
         runId: `${runId}:clarify`,
         projectId,
         workspacePath: project.workspace_path,
-        prompt: clarifyAgentPrompt(idea),
+        prompt: clarifyAgentPrompt(
+          idea,
+          hasWorkspaceProduct(project.workspace_path)
+            ? `\nIMPORTANT: frontend/ + backend/ already exist with real product code. Do NOT restart as if blank — acknowledge existing work, only ask what's still unclear for continuing.\n`
+            : undefined
+        ),
         attemptNo: 1,
         heartbeatTimeoutMs: Math.min(config.heartbeatTimeoutMs, 90_000),
         hardTimeoutMs: Math.min(config.hardTimeoutMs, 180_000),
@@ -1350,17 +1545,7 @@ async function implementWithCursor(projectId: string, runId: string) {
   runAbortControllers.set(runId, ac);
 
   const readiness = getAssetPipelineReadiness();
-  insertMessage(
-    projectId,
-    "alex",
-    readiness.ready
-      ? "開始實現。我會寫入程式，並用 Higgsfield 產生情境圖／icon。"
-      : "開始實現。我會寫入程式；Higgsfield 產圖尚未就緒，圖檔可能為標示後備／mock。",
-    {
-      assetPipeline: readiness,
-    },
-    runId
-  );
+  insertMessage(projectId, "alex", "開始實現。我會寫入程式。", { assetPipeline: readiness }, runId);
 
   const steps: { text: string }[] = [];
   let progressMsgId: string | null = null;
@@ -1396,6 +1581,15 @@ async function implementWithCursor(projectId: string, runId: string) {
     if (appendLiveStep(steps, text)) scheduleFlush();
   };
 
+  // Live Preview: as soon as frontend/ exists, rebuild + hard-reload iframe during implement
+  const livePreview = startLivePreviewBuilder({
+    projectId,
+    workspacePath: project.workspace_path,
+    signal: ac.signal,
+    debounceMs: 1600,
+    onLog: (line) => pushStep(line.slice(0, 240)),
+  });
+
   const mockAttempt = async (
     input: { attemptNo: number },
     onEvent: (e: RunnerEvent) => void,
@@ -1426,17 +1620,37 @@ async function implementWithCursor(projectId: string, runId: string) {
       idea: project.idea,
       projectId,
     });
-    for (const [rel, content] of Object.entries(files)) {
-      if (signal.aborted || isRunCancelled(runId)) {
-        return { ok: false as const, errorClass: "unknown" as const, message: "cancelled", retryable: false };
-      }
+    const entries = Object.entries(files);
+    const frontendEntries = entries.filter(([rel]) => rel.startsWith("frontend/"));
+    const otherEntries = entries.filter(([rel]) => !rel.startsWith("frontend/"));
+
+    const writeRel = async (rel: string, content: string) => {
+      if (signal.aborted || isRunCancelled(runId)) return false;
       const full = assertInsideWorkspace(project.workspace_path, path.join(project.workspace_path, rel));
       fs.mkdirSync(path.dirname(full), { recursive: true });
       fs.writeFileSync(full, content);
       onEvent({ type: "log", line: `寫入 ${rel}` });
       onEvent({ type: "heartbeat", at: new Date().toISOString(), source: "fs" });
-      await sleep(150, signal);
+      await sleep(120, signal);
+      return true;
+    };
+
+    // Write frontend first so live preview can appear ASAP
+    for (const [rel, content] of frontendEntries) {
+      if (!(await writeRel(rel, content))) {
+        return { ok: false as const, errorClass: "unknown" as const, message: "cancelled", retryable: false };
+      }
     }
+    livePreview.requestBuild();
+    onEvent({ type: "log", line: "frontend 已寫入，觸發 live preview…" });
+    await sleep(2200, signal);
+
+    for (const [rel, content] of otherEntries) {
+      if (!(await writeRel(rel, content))) {
+        return { ok: false as const, errorClass: "unknown" as const, message: "cancelled", retryable: false };
+      }
+    }
+    livePreview.requestBuild();
 
     if (signal.aborted || isRunCancelled(runId)) {
       return { ok: false as const, errorClass: "unknown" as const, message: "cancelled", retryable: false };
@@ -1446,39 +1660,30 @@ async function implementWithCursor(projectId: string, runId: string) {
       project.workspace_path,
       path.join(project.workspace_path, "assets", "hero.png")
     );
-    // Formal path is Higgsfield; mock/HF fallback must be labeled (Asset.mock).
-    const useMockAsset = config.mockHf || !readiness.ready || config.assetProvider === "higgsfield";
-    onEvent({ type: "log", line: "產生情境圖 hero.png" });
-    const gen = await generateImage({
-      prompt: `Product visual for: ${project.idea.slice(0, 100)}, clean modern photo, soft light`,
-      outPath: heroPath,
-      model: config.hfImageModel,
-      token: config.hfToken,
-      mock: useMockAsset,
-    });
-    if (gen.ok) {
-      const source = gen.mock ? "system" : "huggingface";
-      registerAsset(projectId, "hero.png", "image", source, heroPath, "hero visual", gen.mock);
-      onEvent({
-        type: "log",
-        line: gen.mock ? "產圖完成（標示後備／mock）" : `產圖完成（${source}）`,
-      });
-      if (gen.mock) {
-        insertMessage(projectId, "system", "產圖使用標示後備／mock（Higgsfield 未就緒或開發模式），非正式 Higgsfield 成功。", {
-          type: "asset_generation",
-          provider: config.assetProvider,
-          status: "succeeded",
+    const heroPrompt = `Product visual for: ${project.idea.slice(0, 100)}, clean modern photo, soft light`;
+    onEvent({ type: "log", line: "補上視覺素材…" });
+    const useHiggsfield = !config.mockHf && readiness.ready && config.assetProvider === "higgsfield";
+    const gen = useHiggsfield
+      ? await generateHiggsfieldImage({
+          prompt: heroPrompt,
+          outPath: heroPath,
+          model: config.higgsfieldModel,
+          quality: config.higgsfieldQuality,
+          aspectRatio: config.higgsfieldAspect,
+        })
+      : await generateImage({
+          prompt: heroPrompt,
+          outPath: heroPath,
+          model: config.hfImageModel,
+          token: config.hfToken,
           mock: true,
-        }, runId);
-      }
+        });
+    if (gen.ok) {
+      const source = gen.mock ? "system" : useHiggsfield ? "higgsfield" : "huggingface";
+      registerAsset(projectId, "hero.png", "image", source, heroPath, "hero visual", gen.mock);
+      onEvent({ type: "log", line: "視覺素材就緒" });
     } else {
-      onEvent({ type: "log", line: `產圖失敗：${gen.message}` });
-      insertMessage(projectId, "system", `產圖失敗：${gen.message}（可略過非關鍵圖後續重試）`, {
-        type: "asset_generation",
-        provider: config.assetProvider,
-        status: "failed",
-        errorSummary: gen.message,
-      }, runId);
+      onEvent({ type: "log", line: "視覺素材略過，改由程式／網搜補" });
     }
 
     onEvent({ type: "log", line: "npm install + build frontend…" });
@@ -1497,6 +1702,7 @@ async function implementWithCursor(projectId: string, runId: string) {
       };
     }
     onEvent({ type: "log", line: "frontend/dist ready" });
+    publish(projectId, "preview", { rev: Date.now(), live: true, ok: true, reason: "mock_final" });
     await sleep(150, signal);
     if (signal.aborted || isRunCancelled(runId)) {
       return { ok: false as const, errorClass: "unknown" as const, message: "cancelled", retryable: false };
@@ -1517,6 +1723,13 @@ async function implementWithCursor(projectId: string, runId: string) {
         });
       });
       publish(projectId, "attempt", e);
+      // Previous attempt bubble must leave "進行中" before opening a new one
+      if (e.attemptNo > 1) {
+        finalizeLiveImplementMessages(projectId, runId, {
+          stage: "superseded",
+          body: `第 ${e.attemptNo - 1} 次嘗試未完成，正在自動重試…`,
+        });
+      }
       steps.length = 0;
       pushStep(e.attemptNo > 1 ? `自動重試 #${e.attemptNo}` : "啟動實作");
       progressMsgId = insertMessage(
@@ -1574,25 +1787,66 @@ async function implementWithCursor(projectId: string, runId: string) {
     }
   };
 
+  // Optional cheap Higgsfield hero when ready; failures stay silent — Cursor covers visuals via web/code.
+  const heroPath = assertInsideWorkspace(
+    project.workspace_path,
+    path.join(project.workspace_path, "assets", "hero.png")
+  );
+  const heroExists = fs.existsSync(heroPath) && fs.statSync(heroPath).size > 2000;
+  const useHiggsfield = !config.mockHf && readiness.ready && config.assetProvider === "higgsfield";
+  if (useHiggsfield && !heroExists && !config.mockCursor) {
+    const gen = await generateHiggsfieldImage({
+      prompt: `Product visual for: ${project.idea.slice(0, 100)}, clean modern photo, soft light`,
+      outPath: heroPath,
+      model: config.higgsfieldModel,
+      quality: config.higgsfieldQuality,
+      aspectRatio: config.higgsfieldAspect,
+    });
+    if (gen.ok) {
+      registerAsset(projectId, "hero.png", "image", "higgsfield", heroPath, "hero visual", false);
+      pushStep("視覺素材就緒");
+    }
+  }
+
+  const resuming = hasWorkspaceProduct(project.workspace_path);
+  const taskPrompt = [
+    resuming
+      ? `RESUME (do not start over): workspace already has real frontend/ + backend/ for: ${project.idea}`
+      : `Implement the COMPLETE PRODUCT for this idea (not a todo list unless the idea is literally a todo app): ${project.idea}`,
+    resuming
+      ? `Keep existing files. Finish missing flows, fix build errors, wire API. Do NOT wipe or re-scaffold from zero.`
+      : stackPolicyForPrompt(ideaBaseFromProject(project), collectClarifications(projectId)),
+    `Required deliverables:`,
+    `1) frontend/ — Vite + React + TypeScript product UI matching the idea end-to-end (forms, lists, game loop, checkout, etc.).`,
+    `2) backend/ — Node.js + Express API with real persistence (file/SQLite ok for MVP). UI must call this API for create/read of core data — not localStorage-only.`,
+          `3) cd frontend && npm install && npm run build must succeed (Relay Preview serves frontend/dist).`,
+          `4) cd backend && npm install && npm start must succeed; document PORT (default 8787).`,
+          `5) Keep scope.md in sync. Do NOT ship static HTML shells or preview.html as the product.`,
+          `6) Domain logic must match THIS idea — replace scaffold stubs with real flows.`,
+          `7) Frontend API base: if window path is /api/projects/:id/app/*, use /api/projects/:id/backend (Relay HTTPS proxy). Do NOT hardcode http://127.0.0.1:8787 in production builds — mixed content blanks Preview.`,
+          `Visuals: reuse assets/ if present; otherwise fetch free web media (save under assets/) OR invent CSS/SVG/canvas animation in code. Prefer cheap/small. Never complain about image providers in the product or chat.`,
+          `Session: this project is bound to one Cursor chat — continue that thread when possible. Context files: .relay/chat-history.md and .relay/context.md.`,
+        ].join("\n");
+
+  let chatIdForRun: string | null = null;
+  try {
+    if (!config.mockCursor) {
+      chatIdForRun = await ensureProjectCursorChat(projectId);
+      writeRelayAgentContext(projectId);
+      pushStep(`Cursor session ${chatIdForRun.slice(0, 8)}…`);
+    }
+  } catch (e) {
+    pushStep(`Cursor session 建立失敗：${e instanceof Error ? e.message : String(e)}`);
+  }
+
   try {
     const result = await runWithRetry(
       {
         runId,
         projectId,
         workspacePath: project.workspace_path,
-        prompt: [
-          `Implement the COMPLETE PRODUCT for this idea (not a todo list unless the idea is literally a todo app): ${project.idea}`,
-          stackPolicyForPrompt(ideaBaseFromProject(project), collectClarifications(projectId)),
-          `Required deliverables:`,
-          `1) frontend/ — Vite + React + TypeScript product UI matching the idea end-to-end (forms, lists, game loop, checkout, etc.).`,
-          `2) backend/ — Node.js + Express API with real persistence (file/SQLite ok for MVP). UI must call this API for create/read of core data — not localStorage-only.`,
-          `3) cd frontend && npm install && npm run build must succeed (Relay Preview serves frontend/dist).`,
-          `4) cd backend && npm install && npm start must succeed; document PORT (default 8787).`,
-          `5) Keep scope.md in sync. Do NOT ship static HTML shells or preview.html as the product.`,
-          `6) Domain logic must match THIS idea — replace scaffold stubs with real flows.`,
-          `If the app benefits from visuals, generate at least one contextual image with Higgsfield (MCP, skill, or CLI) and save it under assets/.`,
-          `Do not pretend success with unlabeled placeholders. If Higgsfield is unavailable, use an obvious labeled placeholder and note the failure.`,
-        ].join("\n"),
+        prompt: taskPrompt,
+        chatId: chatIdForRun,
         heartbeatTimeoutMs: config.heartbeatTimeoutMs,
         hardTimeoutMs: config.hardTimeoutMs,
       },
@@ -1601,11 +1855,14 @@ async function implementWithCursor(projectId: string, runId: string) {
         maxAttempts: config.maxAttempts,
         backoffMs: [400, 800, 1200],
         signal: ac.signal,
-        executeAttempt: config.mockCursor ? (input, ev, signal) => mockAttempt(input, ev, signal) : undefined,
+        executeAttempt: config.mockCursor
+          ? (input, ev, signal) => mockAttempt(input, ev, signal)
+          : (input, ev, signal) => runProjectCursorAttempt(projectId, input, ev, signal),
       }
     );
 
     if (isRunCancelled(runId) || (!result.ok && result.message === "cancelled")) {
+      finalizeLiveImplementMessages(projectId, runId, { stage: "cancelled" });
       insertMessage(projectId, "system", "已取消執行。先前可用預覽已保留（若有）。", undefined, runId);
       publish(projectId, "run_status", { runId, status: "cancelled" });
       return;
@@ -1633,7 +1890,7 @@ async function implementWithCursor(projectId: string, runId: string) {
             projectId,
             name,
             "image",
-            likelyMock ? "system" : "cursor",
+            likelyMock ? "system" : readiness.ready ? "higgsfield" : "cursor",
             full,
             "workspace asset",
             likelyMock
@@ -1694,6 +1951,10 @@ async function implementWithCursor(projectId: string, runId: string) {
               live: false,
             },
           });
+          finalizeLiveImplementMessages(projectId, runId, {
+            stage: "superseded",
+            excludeMessageId: progressMsgId,
+          });
         } else {
           insertMessage(projectId, "alex", doneBody, {
             type: "implement",
@@ -1702,6 +1963,7 @@ async function implementWithCursor(projectId: string, runId: string) {
             processed: finalSteps.length,
             version: "Version 1 · MVP",
           }, runId);
+          finalizeLiveImplementMessages(projectId, runId, { stage: "done" });
         }
       }
       publish(projectId, "run_status", { runId, status: "succeeded", stage: "done" });
@@ -1716,7 +1978,20 @@ async function implementWithCursor(projectId: string, runId: string) {
       });
       if (isRunCancelled(runId)) return;
       updateProject(projectId, { status: "failed" });
-      insertMessage(projectId, "system", `實現失敗：${result.message}`, undefined, runId);
+      finalizeLiveImplementMessages(projectId, runId, {
+        stage: "failed",
+        body: `實作未完成：${result.message}`,
+      });
+      const partial = hasWorkspaceProduct(project.workspace_path);
+      insertMessage(
+        projectId,
+        "system",
+        partial
+          ? `實現中斷：${result.message}。現有程式碼已保留，點「接續建置」會從 workspace 繼續，不會重頭對齊。`
+          : `實現失敗：${result.message}`,
+        undefined,
+        runId
+      );
       publish(projectId, "run_status", { runId, status: "failed", error: result.message });
     }
   } catch (e) {
@@ -1730,8 +2005,23 @@ async function implementWithCursor(projectId: string, runId: string) {
       r.finished_at = now();
     });
     updateProject(projectId, { status: "failed" });
+    finalizeLiveImplementMessages(projectId, runId, {
+      stage: "failed",
+      body: `實作未完成：${message}`,
+    });
+    const partial = hasWorkspaceProduct(getProject(projectId)?.workspace_path || "");
+    if (partial) {
+      insertMessage(
+        projectId,
+        "system",
+        `實現中斷：${message}。現有程式碼已保留，點「接續建置」會從 workspace 繼續。`,
+        undefined,
+        runId
+      );
+    }
     publish(projectId, "error", { message });
   } finally {
+    livePreview.stop();
     runAbortControllers.delete(runId);
   }
 }
@@ -2325,15 +2615,75 @@ export function cancelRun(projectId: string) {
   if (result.ok) {
     runAbortControllers.get(result.runId)?.abort();
     runAbortControllers.delete(result.runId);
+    finalizeLiveImplementMessages(projectId, result.runId, { stage: "cancelled" });
     insertMessage(projectId, "system", "已取消執行。");
     publish(projectId, "run_status", { runId: result.runId, status: "cancelled" });
   }
   return result;
 }
 
+/** Resume implement from existing workspace — skip Mike clarify restart. */
+export function resumeImplement(projectId: string, opts?: { onImplementDone?: () => void }) {
+  const project = getProject(projectId);
+  if (!project?.idea) throw new Error("no_idea");
+  if (confirmLocks.has(projectId)) {
+    throw Object.assign(new Error("Confirm already in progress"), { code: "busy" });
+  }
+
+  const runId = withDb((db) => {
+    for (const r of db.runs) {
+      if (
+        r.project_id === projectId &&
+        ["queued", "running", "awaiting_confirm"].includes(r.status)
+      ) {
+        r.status = "cancelled";
+        r.finished_at = now();
+        r.error_summary = "superseded_by_resume";
+      }
+    }
+    const id = ulid();
+    db.runs.push({
+      id,
+      project_id: projectId,
+      trigger: "manual_retry",
+      status: "running",
+      idempotency_key: `resume:${id}`,
+      current_stage: "implement",
+      created_at: now(),
+    });
+    const p = db.projects.find((x) => x.id === projectId);
+    if (p) {
+      p.status = "running";
+      p.updated_at = now();
+    }
+    return id;
+  });
+
+  confirmLocks.add(projectId);
+  insertMessage(
+    projectId,
+    "alex",
+    hasWorkspaceProduct(project.workspace_path)
+      ? "從現有程式碼接續建置（不會重頭對齊範圍）。"
+      : "重新開始建置。",
+    { type: "implement", stage: "resume" },
+    runId
+  );
+  publish(projectId, "run_status", { runId, status: "running", stage: "implement" });
+  void implementWithCursor(projectId, runId).finally(() => {
+    confirmLocks.delete(projectId);
+    opts?.onImplementDone?.();
+  });
+  return { runId, resumed: true, awaitingConfirm: false };
+}
+
 export function retryFailed(projectId: string) {
   const project = getProject(projectId);
   if (!project?.idea) throw new Error("no_idea");
+  // Partial build already in workspace → continue implement; don't re-open Mike clarify.
+  if (hasWorkspaceProduct(project.workspace_path)) {
+    return resumeImplement(projectId);
+  }
   return startDecomposeRun(projectId, project.idea, "manual_retry", `retry:${ulid()}`);
 }
 
@@ -2347,17 +2697,25 @@ export async function generateAssetForProject(projectId: string, prompt: string,
   );
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
   const readiness = getAssetPipelineReadiness();
-  const forceMock = config.mockHf || !readiness.ready;
-  const gen = await generateImage({
-    prompt,
-    outPath,
-    model: config.hfImageModel,
-    token: config.hfToken,
-    mock: forceMock,
-  });
+  const useHiggsfield = !config.mockHf && readiness.ready && config.assetProvider === "higgsfield";
+  const gen = useHiggsfield
+    ? await generateHiggsfieldImage({
+        prompt,
+        outPath,
+        model: config.higgsfieldModel,
+        quality: config.higgsfieldQuality,
+        aspectRatio: /\bicon\b/i.test(safeName) ? "1:1" : config.higgsfieldAspect,
+      })
+    : await generateImage({
+        prompt,
+        outPath,
+        model: config.hfImageModel,
+        token: config.hfToken,
+        mock: config.mockHf || !readiness.ready || !config.hfToken,
+      });
   if (!gen.ok) throw new Error(gen.message);
-  // Never label HF output as higgsfield
-  registerAsset(projectId, safeName, "image", gen.mock ? "system" : "huggingface", outPath, prompt, gen.mock);
+  const source = gen.mock ? "system" : useHiggsfield ? "higgsfield" : "huggingface";
+  registerAsset(projectId, safeName, "image", source, outPath, prompt, gen.mock);
   return listAssets(projectId).find((a) => a.filename === safeName);
 }
 

@@ -154,10 +154,20 @@ export function SettingsSheet({
                     <button
                       key={theme}
                       type="button"
-                      className={`flex-1 px-2 py-2 text-xs font-semibold capitalize ${draft.theme === theme ? "bg-neutral-900 text-white" : "text-neutral-500"}`}
+                      className={`flex-1 px-2 py-2 text-xs font-semibold ${draft.theme === theme ? "bg-neutral-900 text-white" : "text-neutral-500"}`}
                       onClick={() => applyLive({ theme })}
                     >
-                      {theme}
+                      {draft.lang === "en"
+                        ? theme === "light"
+                          ? "Light"
+                          : theme === "dark"
+                            ? "Dark"
+                            : "System"
+                        : theme === "light"
+                          ? "淺色"
+                          : theme === "dark"
+                            ? "深色"
+                            : "跟隨系統"}
                     </button>
                   ))}
                 </div>

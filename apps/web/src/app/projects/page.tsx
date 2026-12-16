@@ -59,7 +59,7 @@ export default function AllProjectsPage() {
         ) : (
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
             {projects.map((p) => {
-              const plain = plainStatus(p.status);
+              const plain = plainStatus(p.status, prefs.lang);
               return (
                 <button
                   key={p.id}

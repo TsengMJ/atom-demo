@@ -195,7 +195,7 @@ function TreeItem({
       role="treeitem"
       title={node.path}
       className={`flex w-full items-center gap-1.5 rounded-md px-1 py-1 text-left ${
-        active ? "bg-neutral-200 font-semibold text-neutral-900" : "hover:bg-neutral-100"
+        active ? "bg-neutral-200 font-semibold text-neutral-900 dark:bg-neutral-700" : "hover:bg-neutral-100"
       }`}
       style={{ paddingLeft: pad + 4 }}
       onClick={() => onSelect(node.path)}

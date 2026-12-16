@@ -48,6 +48,8 @@ export default function ProjectWorkspacePage() {
   const prevStatusRef = useRef<string>("");
   const [device, setDevice] = useState<"web" | "mobile">("web");
   const [previewRev, setPreviewRev] = useState(0);
+  /** Bumps Code/Assets file tree refresh (independent of preview). */
+  const [filesRev, setFilesRev] = useState(0);
   const [assets, setAssets] = useState<Asset[]>([]);
   const [assetFilter, setAssetFilter] = useState("all");
   const [files, setFiles] = useState<FileEntry[]>([]);
@@ -56,7 +58,8 @@ export default function ProjectWorkspacePage() {
   const [busy, setBusy] = useState(false);
   const [statusNote, setStatusNote] = useState("draft");
   const [pendingConfirmId, setPendingConfirmId] = useState<string | null>(null);
-  const [assetReady, setAssetReady] = useState<boolean | null>(null);
+  const [hasAppDist, setHasAppDist] = useState(false);
+  const [hasProductCode, setHasProductCode] = useState(false);
   const [chatWidth, setChatWidth] = useState(360);
   const [draggingSplit, setDraggingSplit] = useState(false);
   const splitRef = useRef<HTMLDivElement>(null);
@@ -84,18 +87,26 @@ export default function ProjectWorkspacePage() {
     [bootstrapped, messages, project?.status, statusNote]
   );
 
-  /** Confirm CTA only after Mike has asked clarify questions (not while still "understanding…"). */
+  /**
+   * Scope confirm is available only from the *latest* clarify turn.
+   * Using messages.some() wrongly kept the CTA while a new Retry clarify was still live
+   * (old questions messages from the previous run still matched).
+   */
   const clarifyReady = useMemo(() => {
     if (project?.status !== "awaiting_confirm") return false;
-    return messages.some((m) => {
-      if (m.role !== "mike") return false;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (m.role !== "mike") continue;
       try {
         const a = m.activity_json ? JSON.parse(m.activity_json) : null;
-        return a?.type === "clarify" && (a?.stage === "questions" || a?.ack === true || a?.stage === "fallback");
+        if (a?.type !== "clarify") continue;
+        if (a.live || a.stage === "agent_running") return false;
+        return a.stage === "questions" || a.ack === true || a.stage === "fallback";
       } catch {
-        return false;
+        continue;
       }
-    });
+    }
+    return false;
   }, [project?.status, messages]);
 
   const clarifyPending = project?.status === "awaiting_confirm" && !clarifyReady;
@@ -210,7 +221,8 @@ export default function ProjectWorkspacePage() {
     setMessages(data.messages || []);
     setAssets(data.assets || []);
     setStatusNote(data.project.status);
-    if (data.assetPipeline) setAssetReady(Boolean(data.assetPipeline.ready));
+    setHasAppDist(Boolean(data.ui?.hasFrontendDist));
+    setHasProductCode(Boolean(data.ui?.hasWorkspaceProduct));
     // Restore ambiguous intent CTA only while still drafting (not during scope clarify)
     const msgs: Message[] = data.messages || [];
     if (["awaiting_confirm", "running", "ready", "verifying"].includes(data.project.status)) {
@@ -245,6 +257,7 @@ export default function ProjectWorkspacePage() {
     setBusy(false);
     setPreviewSrc(null);
     setPreviewRev(0);
+    setFilesRev(0);
     prevStatusRef.current = "";
     void load();
   }, [load]);
@@ -295,7 +308,11 @@ export default function ProjectWorkspacePage() {
         ) {
           scheduleReload();
         }
-        if (payload.event === "preview") setPreviewRev((n) => n + 1);
+        if (payload.event === "preview") {
+          setPreviewRev((n) => n + 1);
+          setFilesRev((n) => n + 1);
+        }
+        if (payload.event === "run_status") setFilesRev((n) => n + 1);
         if (payload.event === "attempt" && data?.type === "attempt_started" && data?.attemptNo > 1) {
           setStatusNote(`Auto-retry #${data.attemptNo}`);
         }
@@ -317,6 +334,21 @@ export default function ProjectWorkspacePage() {
     }, 1500);
     return () => clearInterval(t);
   }, [bootstrapped, clarifyPending, load]);
+
+  // While implementing: refresh Code tree + re-probe Preview (live builds publish too; this is a safety net)
+  useEffect(() => {
+    const running =
+      project?.status === "running" ||
+      project?.status === "verifying" ||
+      project?.status === "queued" ||
+      String(statusNote).toLowerCase().startsWith("auto-retry");
+    if (!bootstrapped || !running) return;
+    const t = setInterval(() => {
+      if (panel === "code") setFilesRev((n) => n + 1);
+      if (panel === "preview") setPreviewRev((n) => n + 1);
+    }, 2500);
+    return () => clearInterval(t);
+  }, [bootstrapped, project?.status, statusNote, panel]);
 
   useEffect(() => {
     const seq = loadSeqRef.current;
@@ -345,7 +377,7 @@ export default function ProjectWorkspacePage() {
           setAssets(d.assets || []);
         });
     }
-  }, [panel, id, assetFilter, previewRev]);
+  }, [panel, id, assetFilter, previewRev, filesRev]);
 
   useEffect(() => {
     if (panel !== "code" || !filePath) return;
@@ -361,17 +393,21 @@ export default function ProjectWorkspacePage() {
       });
   }, [panel, id, filePath, previewRev]);
 
-  // Preview: prefer Vite dist via /app; legacy HTML shell via opaque blob (2B)
+  // Preview: prefer Vite dist via /app; legacy HTML shell via opaque blob (2B).
+  // Show existing dist even during awaiting_confirm / draft — don't blank a half-built app.
   useEffect(() => {
     let cancelled = false;
-    const waiting = statusNote === "draft" || statusNote === "awaiting_confirm";
+    const blockEmptyShell = (statusNote === "draft" || statusNote === "awaiting_confirm") && !hasAppDist;
     const revokeBlob = () => {
       if (previewBlobRef.current) {
         URL.revokeObjectURL(previewBlobRef.current);
         previewBlobRef.current = null;
       }
     };
-    if (waiting || panel !== "preview") {
+    if (panel !== "preview") {
+      return;
+    }
+    if (blockEmptyShell) {
       revokeBlob();
       setPreviewSrc(null);
       return;
@@ -379,16 +415,23 @@ export default function ProjectWorkspacePage() {
     (async () => {
       try {
         // Prefer index.html — `/app/` 308-redirects to `/app` and breaks Vite relative assets.
-        const appUrl = `/api/projects/${id}/app/index.html?r=${previewRev}`;
+        // Always pass share_token so iframe subresources auth without relying on cookies.
+        const shareQ = project?.share_token
+          ? `&share=${encodeURIComponent(project.share_token)}`
+          : "";
+        const appUrl = `/api/projects/${id}/app/index.html?r=${previewRev}${shareQ}`;
         const appProbe = await fetch(appUrl, { method: "GET", credentials: "same-origin" });
         if (cancelled) return;
         if (appProbe.ok) {
           revokeBlob();
+          setHasAppDist(true);
           setPreviewSrc(appUrl);
           return;
         }
 
-        const res = await fetch(`/api/projects/${id}/preview-html?r=${previewRev}`);
+        const res = await fetch(`/api/projects/${id}/preview-html?r=${previewRev}`, {
+          credentials: "same-origin",
+        });
         const ct = res.headers.get("content-type") || "";
         if (ct.includes("application/json")) {
           const meta = (await res.json()) as { mode?: string; path?: string };
@@ -396,7 +439,7 @@ export default function ProjectWorkspacePage() {
           if (meta.mode === "app" && meta.path) {
             revokeBlob();
             const path = meta.path.endsWith("/") ? `${meta.path}index.html` : meta.path;
-            setPreviewSrc(`${path}?r=${previewRev}`);
+            setPreviewSrc(`${path}?r=${previewRev}${shareQ}`);
           } else {
             setPreviewSrc(null);
           }
@@ -422,7 +465,7 @@ export default function ProjectWorkspacePage() {
     return () => {
       cancelled = true;
     };
-  }, [id, previewRev, statusNote, panel]);
+  }, [id, previewRev, statusNote, panel, hasAppDist, project?.share_token]);
 
   // Parent proxies preview API calls (opaque iframe cannot use cookies/same-origin fetch)
   useEffect(() => {
@@ -499,28 +542,6 @@ export default function ProjectWorkspacePage() {
     }
   }
 
-  async function sendScopeConfirm() {
-    if (busy) return;
-    setComposer("確認開始建置");
-    setBusy(true);
-    try {
-      const res = await fetch(`/api/projects/${id}/messages`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: "確認開始建置" }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        alert(data.error?.message || "Failed");
-        return;
-      }
-      setComposer("");
-      await load();
-    } finally {
-      setBusy(false);
-    }
-  }
-
   async function saveFile() {
     const res = await fetch(`/api/projects/${id}/files`, {
       method: "PUT",
@@ -585,7 +606,7 @@ export default function ProjectWorkspacePage() {
     }
   }
 
-  const statusPlain = plainStatus(statusNote);
+  const statusPlain = plainStatus(statusNote, shellPrefs.lang);
   const t = shellCopy(shellPrefs.lang);
   const starters = startersForLang(shellPrefs.lang);
 
@@ -599,9 +620,9 @@ export default function ProjectWorkspacePage() {
 
   return (
     <AppShell variant="workspace" activeProjectId={id} onPrefsChange={setShellPrefs}>
-    <div className="flex h-screen min-w-0 flex-1 flex-col bg-neutral-100">
-      <header className="flex h-13 items-center gap-3 border-b border-neutral-200 bg-white px-3">
-        <button type="button" className="rounded-lg border border-neutral-200 px-2 py-1 text-sm" onClick={() => router.push("/")} title="Home">
+    <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-neutral-100">
+      <header className="flex min-h-12 shrink-0 flex-wrap items-center gap-2 border-b border-neutral-200 bg-white px-3 py-2 sm:gap-3">
+        <button type="button" className="shrink-0 rounded-lg border border-neutral-200 px-2 py-1 text-sm" onClick={() => router.push("/")} title="Home">
           ←
         </button>
         {editingTitle ? (
@@ -610,7 +631,7 @@ export default function ProjectWorkspacePage() {
             value={titleDraft}
             maxLength={80}
             aria-label="Project title"
-            className="max-w-[240px] rounded-md border border-neutral-300 bg-white px-2 py-1 text-sm font-medium text-neutral-900 outline-none ring-neutral-400 focus:ring-2"
+            className="min-w-0 max-w-[min(40vw,280px)] rounded-md border border-neutral-300 bg-white px-2 py-1 text-sm font-medium text-neutral-900 outline-none ring-neutral-400 focus:ring-2 sm:max-w-[320px]"
             onChange={(e) => setTitleDraft(e.target.value)}
             onBlur={() => void commitTitle()}
             onKeyDown={(e) => {
@@ -629,17 +650,17 @@ export default function ProjectWorkspacePage() {
         ) : (
           <button
             type="button"
-            title="Rename project"
+            title={t.rename}
             onClick={beginEditTitle}
-            className="max-w-[200px] truncate rounded-md px-1.5 py-0.5 text-left text-sm font-medium text-neutral-700 hover:bg-neutral-100"
+            className="min-w-0 max-w-[min(40vw,280px)] truncate rounded-md px-1.5 py-0.5 text-left text-sm font-medium text-neutral-700 hover:bg-neutral-100 sm:max-w-[320px]"
           >
             {project?.title || "…"}
           </button>
         )}
-        <div className="min-w-0">
+        <div className="min-w-0 flex-1 basis-[12rem] sm:basis-auto">
           <span
             title={statusNote}
-            className={`inline-flex rounded-full px-2.5 py-1 text-xs font-semibold ${
+            className={`inline-flex max-w-full whitespace-nowrap rounded-full px-2.5 py-1 text-xs font-semibold ${
               statusPlain.tone === "ready"
                 ? "bg-green-50 text-green-700"
                 : statusPlain.tone === "failed" || statusPlain.tone === "cancelled"
@@ -654,28 +675,22 @@ export default function ProjectWorkspacePage() {
             {statusPlain.label}
           </span>
           {statusPlain.next && (
-            <p className="mt-0.5 max-w-[220px] truncate text-[11px] text-neutral-500">
+            <p className="mt-0.5 line-clamp-2 max-w-full text-[11px] text-neutral-500 sm:line-clamp-1 sm:max-w-[min(42vw,420px)]" title={statusPlain.next}>
               <strong className="font-semibold text-neutral-700">{t.nextStep}</strong> · {statusPlain.next}
             </p>
           )}
         </div>
-        <div className="flex-1" />
-        {assetReady === false && (
-          <span className="rounded-full bg-neutral-100 px-2.5 py-1 text-[11px] font-semibold text-neutral-600" title="Higgsfield not verified on Relay path">
-            assets: not ready
-          </span>
-        )}
-        {assetReady === true && (
-          <span className="rounded-full bg-green-50 px-2.5 py-1 text-[11px] font-semibold text-green-700">assets: ready</span>
-        )}
-        <button type="button" onClick={share} className="rounded-lg border border-neutral-200 bg-white px-3 py-1.5 text-sm font-semibold">
+        <div className="ml-auto flex shrink-0 flex-wrap items-center gap-2">
+        <button type="button" onClick={share} className="whitespace-nowrap rounded-lg border border-neutral-200 bg-white px-3 py-1.5 text-sm font-semibold">
           {t.share}
         </button>
         <button
           type="button"
-          className="rounded-lg border border-neutral-200 px-3 py-1.5 text-sm font-semibold text-neutral-600 hover:border-red-200 hover:bg-red-50 hover:text-red-700"
+          className="whitespace-nowrap rounded-lg border border-neutral-200 px-3 py-1.5 text-sm font-semibold text-neutral-600 hover:border-red-200 hover:bg-red-50 hover:text-red-700"
           onClick={async () => {
-            if (!confirm(`Delete “${project?.title || "Untitled"}”? This cannot be undone.`)) return;
+            if (!confirm(shellPrefs.lang === "en"
+              ? `Delete “${project?.title || "Untitled"}”? This cannot be undone.`
+              : `刪除「${project?.title || "未命名"}」？此操作無法復原。`)) return;
             const res = await fetch(`/api/projects/${id}`, { method: "DELETE" });
             if (!res.ok) {
               const data = await res.json().catch(() => ({}));
@@ -736,6 +751,7 @@ export default function ProjectWorkspacePage() {
             {t.retry}
           </button>
         )}
+        </div>
       </header>
 
       {loadError ? (
@@ -811,12 +827,12 @@ export default function ProjectWorkspacePage() {
           </div>
         </div>
       ) : (
-      <div ref={splitRef} className="flex min-h-0 flex-1 flex-col md:flex-row">
+      <div ref={splitRef} className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">
         <aside
-          className="flex min-h-0 w-full flex-col border-b border-neutral-200 bg-neutral-50 md:w-[var(--relay-chat-w)] md:shrink-0 md:border-b-0"
+          className="flex max-h-[48vh] min-h-0 w-full flex-col overflow-hidden border-b border-neutral-200 bg-neutral-50 md:max-h-none md:w-[var(--relay-chat-w)] md:shrink-0 md:border-b-0"
           style={{ ["--relay-chat-w" as string]: `${chatWidth}px` }}
         >
-          <div className="min-h-0 flex-1 space-y-4 overflow-auto p-3">
+          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overflow-x-hidden p-3">
             {messages.map((m) => (
               <MessageBubble key={m.id} message={m} />
             ))}
@@ -853,48 +869,35 @@ export default function ProjectWorkspacePage() {
                 Mike 正在理解構想並準備對齊問題，請稍候…
               </div>
             )}
-            {clarifyReady && (
-              <div className="rounded-xl border border-amber-200 bg-amber-50/80 px-3 py-2 text-xs text-amber-900">
-                對齊後可點下方開始，或在對話輸入「確認開始建置」。
-                <div className="mt-2">
-                  <button
-                    type="button"
-                    disabled={busy}
-                    className="rounded-lg bg-neutral-900 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-40"
-                    onClick={() => void sendScopeConfirm()}
-                  >
-                    確認開始建置
-                  </button>
-                </div>
-              </div>
-            )}
           </div>
           {shellPrefs.showChips && (
-            <SuggestChips
-              chips={chipsForStatus(statusNote, clarifyReady)}
-              disabled={busy}
-              onFill={(text) => {
-                setComposer(text);
-                composerRef.current?.focus();
-              }}
-              onAction={(action) => {
-                if (busy) return;
-                if (action === "confirm") void sendScopeConfirm();
-                if (action === "retry") {
-                  setBusy(true);
-                  void fetch(`/api/projects/${id}/retry`, { method: "POST" })
-                    .then(load)
-                    .finally(() => setBusy(false));
-                }
-              }}
-            />
+            <div className="shrink-0">
+              <SuggestChips
+                chips={chipsForStatus(statusNote, clarifyReady, hasProductCode, shellPrefs.lang)}
+                disabled={busy || clarifyPending}
+                onFill={(text) => {
+                  setComposer(text);
+                  composerRef.current?.focus();
+                }}
+                onAction={(action) => {
+                  if (busy) return;
+                  // Scope confirm is composer-only — no one-click confirm action
+                  if (action === "retry") {
+                    setBusy(true);
+                    void fetch(`/api/projects/${id}/retry`, { method: "POST" })
+                      .then(load)
+                      .finally(() => setBusy(false));
+                  }
+                }}
+              />
+            </div>
           )}
-          <div className="p-3">
+          <div className="shrink-0 p-3">
             <div className="flex items-end gap-2 rounded-2xl border border-neutral-200 bg-white p-2 shadow-sm">
               <textarea
                 ref={composerRef}
                 className="min-h-[44px] flex-1 resize-none bg-transparent p-2 text-sm outline-none"
-                placeholder="Ask the team to bring your idea to life"
+                placeholder={t.homePlaceholder}
                 value={composer}
                 onChange={(e) => setComposer(e.target.value)}
                 onKeyDown={(e) => {
@@ -948,8 +951,8 @@ export default function ProjectWorkspacePage() {
           <span className="pointer-events-none absolute inset-y-0 -left-1 -right-1" />
         </div>
 
-        <section className="flex min-h-0 min-w-0 flex-1 flex-col">
-          <div className="flex items-center gap-1 border-b border-neutral-200 bg-white px-2">
+        <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+          <div className="flex shrink-0 flex-wrap items-center gap-1 border-b border-neutral-200 bg-white px-2">
             {(
               [
                 ["preview", "Preview"],
@@ -961,59 +964,115 @@ export default function ProjectWorkspacePage() {
                 key={key}
                 type="button"
                 onClick={() => selectPanel(key)}
-                className={`rounded-lg px-3 py-2 text-sm font-medium ${panel === key ? "bg-neutral-100 text-neutral-900" : "text-neutral-500"}`}
+                className={`shrink-0 rounded-lg px-3 py-2 text-sm font-medium ${panel === key ? "bg-neutral-100 text-neutral-900" : "text-neutral-500"}`}
               >
                 {label}
               </button>
             ))}
-            <div className="flex-1" />
+            <div className="min-w-2 flex-1" />
             {panel === "preview" && (
-              <div className="flex items-center gap-2 py-2">
-                <div className="overflow-hidden rounded-full border border-neutral-200">
-                  <button type="button" className={`px-3 py-1 text-xs font-semibold ${device === "web" ? "bg-neutral-900 text-white" : ""}`} onClick={() => setDevice("web")}>
+              <div className="flex flex-wrap items-center gap-2 py-2">
+                {(project?.status === "running" ||
+                  project?.status === "verifying" ||
+                  String(statusNote).toLowerCase().startsWith("auto-retry")) && (
+                  <span className="inline-flex items-center gap-1.5 rounded-full bg-blue-50 px-2.5 py-1 text-[11px] font-semibold text-blue-700">
+                    <svg className="h-3 w-3 animate-spin" viewBox="0 0 24 24" fill="none" aria-hidden>
+                      <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="3" />
+                      <path
+                        className="opacity-80"
+                        fill="currentColor"
+                        d="M4 12a8 8 0 018-8V2C5.373 2 0 7.373 0 14h2zm2 5.291A7.962 7.962 0 014 12H2c0 3.042 1.135 5.824 3 7.938l1-1.647z"
+                      />
+                    </svg>
+                    {shellPrefs.lang === "en" ? "Live updating" : "隨建置更新中"}
+                  </span>
+                )}
+                <div className="relay-seg inline-flex items-center rounded-full border border-neutral-200 p-0.5">
+                  <button
+                    type="button"
+                    className={`relay-seg-btn rounded-full px-3 py-1 text-xs font-semibold ${device === "web" ? "relay-seg-active" : "text-neutral-500"}`}
+                    onClick={() => setDevice("web")}
+                  >
                     Web
                   </button>
-                  <button type="button" className={`px-3 py-1 text-xs font-semibold ${device === "mobile" ? "bg-neutral-900 text-white" : ""}`} onClick={() => setDevice("mobile")}>
+                  <button
+                    type="button"
+                    className={`relay-seg-btn rounded-full px-3 py-1 text-xs font-semibold ${device === "mobile" ? "relay-seg-active" : "text-neutral-500"}`}
+                    onClick={() => setDevice("mobile")}
+                  >
                     Mobile
                   </button>
                 </div>
-                <button type="button" className="rounded-lg border border-neutral-200 px-2 py-1 text-xs" onClick={() => setPreviewRev((n) => n + 1)}>
+                <button type="button" className="shrink-0 rounded-lg border border-neutral-200 px-2 py-1 text-xs" onClick={() => setPreviewRev((n) => n + 1)}>
                   Reload
                 </button>
               </div>
             )}
             {panel === "code" && (
-              <button type="button" className="my-2 rounded-lg bg-neutral-900 px-3 py-1.5 text-xs font-semibold text-white" onClick={saveFile}>
+              <button type="button" className="my-2 shrink-0 rounded-lg bg-neutral-900 px-3 py-1.5 text-xs font-semibold text-white" onClick={saveFile}>
                 Save
               </button>
             )}
           </div>
 
-          <div className="min-h-0 flex-1 p-3">
+          <div className="min-h-0 flex-1 overflow-hidden p-3">
             {panel === "preview" && (
-              <div className={`mx-auto h-full overflow-hidden rounded-2xl border border-neutral-200 bg-white shadow-sm ${device === "mobile" ? "max-w-[390px]" : "w-full"}`}>
-                {statusNote === "draft" || statusNote === "awaiting_confirm" ? (
+              <div className={`relative mx-auto h-full overflow-hidden rounded-2xl border border-neutral-200 bg-white shadow-sm ${device === "mobile" ? "max-w-[390px]" : "w-full"}`}>
+                {(statusNote === "draft" || statusNote === "awaiting_confirm") && !hasAppDist && !previewSrc ? (
                   <div className="grid h-full place-items-center p-6 text-center">
                     <div>
                       <EmptyHeroArt variant="panel" />
                       <p className="mt-4 text-sm font-medium text-neutral-700">
-                        {statusNote === "awaiting_confirm" ? "跟 Mike 在對話裡對齊範圍" : "Waiting for build"}
+                        {hasProductCode
+                          ? "程式碼已在，Preview 建置尚未完成"
+                          : statusNote === "awaiting_confirm"
+                            ? "跟 Mike 在對話裡對齊範圍"
+                            : "Waiting for build"}
                       </p>
                       <p className="mt-1 text-xs text-neutral-500">
-                        {statusNote === "awaiting_confirm"
-                          ? "直接回覆客製細節，確認後開始建置；Preview 會在實現完成後出現。"
-                          : "Preview appears after the team finishes implementing."}
+                        {hasProductCode
+                          ? "點「接續現有程式碼建置」會從現有 workspace 接續；不會重頭對齊。"
+                          : statusNote === "awaiting_confirm"
+                            ? "直接回覆客製細節，確認後開始建置；前端一寫入 Preview 就會開始更新。"
+                            : "確認建置後，前端一出現就會盡快顯示在這裡。"}
                       </p>
+                    </div>
+                  </div>
+                ) : !previewSrc ? (
+                  <div className="grid h-full place-items-center p-6 text-center">
+                    <div>
+                      {(statusNote === "failed" || statusNote === "cancelled") && hasProductCode ? (
+                        <>
+                          <EmptyHeroArt variant="panel" />
+                          <p className="mt-4 text-sm font-medium text-neutral-700">建置中斷，程式碼已保留</p>
+                          <p className="mt-1 text-xs text-neutral-500">點「接續建置」從現有 frontend／backend 繼續；完成後 Preview 會更新。</p>
+                        </>
+                      ) : (
+                        <>
+                          <svg className="mx-auto h-7 w-7 animate-spin text-neutral-400" viewBox="0 0 24 24" fill="none" aria-hidden>
+                            <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="3" />
+                            <path
+                              className="opacity-80"
+                              fill="currentColor"
+                              d="M4 12a8 8 0 018-8V2C5.373 2 0 7.373 0 14h2zm2 5.291A7.962 7.962 0 014 12H2c0 3.042 1.135 5.824 3 7.938l1-1.647z"
+                            />
+                          </svg>
+                          <p className="mt-4 text-sm font-medium text-neutral-700">正在等前端產出…</p>
+                          <p className="mt-1 text-xs text-neutral-500">寫入 frontend 後會自動建置並硬重新整理 Preview</p>
+                        </>
+                      )}
                     </div>
                   </div>
                 ) : (
                   <iframe
+                    key={previewRev}
                     ref={previewIframeRef}
                     title="preview"
-                    src={previewSrc || "about:blank"}
-                    className="h-full w-full border-0"
-                    sandbox="allow-scripts allow-forms"
-                    referrerPolicy="no-referrer"
+                    src={previewSrc}
+                    className="h-full w-full border-0 bg-white"
+                    // allow-same-origin: Vite app needs cookies + localStorage under /app/.
+                    // Generated preview is project-scoped; still omit allow-top-navigation.
+                    sandbox="allow-scripts allow-forms allow-same-origin"
                   />
                 )}
               </div>
@@ -1126,9 +1185,12 @@ function MessageBubble({ message }: { message: Message }) {
   const role = message.role === "mike" ? "Team Leader" : message.role === "alex" ? "Engineer" : "Relay";
   const color = message.role === "mike" ? "bg-indigo-500" : message.role === "alex" ? "bg-sky-500" : "bg-neutral-500";
 
+  // Hide internal/harness jargon that should never face the user (even if old messages still have it)
+  const INTERNAL_STEP =
+    /閒聊還是要做產品|啟動對齊\s*agent|整理你的補充|判斷這是|agent_classifying/i;
   const meaningfulSteps = (activity?.steps || [])
     .map((s) => ({ text: (s.text || "").trim() }))
-    .filter((s) => s.text.length >= 2);
+    .filter((s) => s.text.length >= 2 && !INTERNAL_STEP.test(s.text));
   const live =
     Boolean(activity?.live) ||
     activity?.stage === "running" ||
@@ -1137,6 +1199,8 @@ function MessageBubble({ message }: { message: Message }) {
   const showSteps =
     meaningfulSteps.length > 0 &&
     (activity?.type !== "clarify" || live || activity?.stage === "agent_running" || (activity?.steps?.length || 0) > 1);
+  // Intent/clarify waiting with no stream lines yet — spinner only, no judgment copy
+  const showLiveOnly = live && meaningfulSteps.length === 0;
 
   // Steps happened while the agent was working — show them before the final reply (time order)
   const bodyTrim = (message.body || "").trim();
@@ -1158,17 +1222,65 @@ function MessageBubble({ message }: { message: Message }) {
         <strong className="text-neutral-900">{name}</strong>
         <span>| {role}</span>
       </div>
+      {showLiveOnly && (
+        <div className="inline-flex items-center gap-2 rounded-xl border border-neutral-200 bg-white px-3 py-2.5 text-sm font-semibold text-neutral-700">
+          <svg className="h-3.5 w-3.5 shrink-0 animate-spin text-neutral-500" viewBox="0 0 24 24" fill="none" aria-hidden>
+            <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="3" />
+            <path
+              className="opacity-80"
+              fill="currentColor"
+              d="M4 12a8 8 0 018-8V2C5.373 2 0 7.373 0 14h2zm2 5.291A7.962 7.962 0 014 12H2c0 3.042 1.135 5.824 3 7.938l1-1.647z"
+            />
+          </svg>
+          <span>進行中</span>
+        </div>
+      )}
       {showSteps && (
         <details open={live || undefined} className="overflow-hidden rounded-xl border border-neutral-200 bg-white">
-          <summary className="cursor-pointer list-none px-3 py-2.5 text-sm font-semibold text-neutral-700">
-            {live ? `進行中 · ${meaningfulSteps.length} steps` : `${meaningfulSteps.length} steps`}
+          <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-2.5 text-sm font-semibold text-neutral-700">
+            {live && (
+              <svg
+                className="h-3.5 w-3.5 shrink-0 animate-spin text-neutral-500"
+                viewBox="0 0 24 24"
+                fill="none"
+                aria-hidden
+              >
+                <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="3" />
+                <path
+                  className="opacity-80"
+                  fill="currentColor"
+                  d="M4 12a8 8 0 018-8V2C5.373 2 0 7.373 0 14h2zm2 5.291A7.962 7.962 0 014 12H2c0 3.042 1.135 5.824 3 7.938l1-1.647z"
+                />
+              </svg>
+            )}
+            <span>{live ? `進行中 · ${meaningfulSteps.length} steps` : `${meaningfulSteps.length} steps`}</span>
           </summary>
           <div className="max-h-64 space-y-2 overflow-auto border-t border-neutral-100 px-3 py-3">
-            {meaningfulSteps.map((s, i) => (
-              <div key={`${i}-${s.text.slice(0, 24)}`} className="relative border-l border-dashed border-neutral-300 pl-3">
-                <p className="whitespace-pre-wrap font-mono text-[12px] leading-relaxed text-neutral-700">{s.text}</p>
-              </div>
-            ))}
+            {meaningfulSteps.map((s, i) => {
+              const isLast = i === meaningfulSteps.length - 1;
+              return (
+                <div key={`${i}-${s.text.slice(0, 24)}`} className="relative border-l border-dashed border-neutral-300 pl-3">
+                  <p className="flex items-start gap-2 whitespace-pre-wrap font-mono text-[12px] leading-relaxed text-neutral-700">
+                    <span className="min-w-0 flex-1 break-all">{s.text}</span>
+                    {live && isLast && (
+                      <svg
+                        className="mt-0.5 h-3 w-3 shrink-0 animate-spin text-neutral-400"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        aria-hidden
+                      >
+                        <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="3" />
+                        <path
+                          className="opacity-80"
+                          fill="currentColor"
+                          d="M4 12a8 8 0 018-8V2C5.373 2 0 7.373 0 14h2zm2 5.291A7.962 7.962 0 014 12H2c0 3.042 1.135 5.824 3 7.938l1-1.647z"
+                        />
+                      </svg>
+                    )}
+                  </p>
+                </div>
+              );
+            })}
           </div>
         </details>
       )}

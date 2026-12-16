@@ -39,16 +39,21 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string; pat
     return new Response("Forbidden", { status: 403 });
   }
 
+  const share =
+    new URL(req.url).searchParams.get("share")?.trim() ||
+    (access.via === "share" ? access.project.share_token : "") ||
+    "";
+
   if (!fs.existsSync(target) || fs.statSync(target).isDirectory()) {
     // SPA fallback
     const index = path.join(dist, "index.html");
     if (!fs.existsSync(index)) return new Response("Not found", { status: 404 });
-    return htmlResponse(id, fs.readFileSync(index, "utf8"));
+    return htmlResponse(id, fs.readFileSync(index, "utf8"), share || access.project.share_token);
   }
 
   const ext = path.extname(target).toLowerCase();
   if (ext === ".html") {
-    return htmlResponse(id, fs.readFileSync(target, "utf8"));
+    return htmlResponse(id, fs.readFileSync(target, "utf8"), share || access.project.share_token);
   }
   return new Response(fs.readFileSync(target), {
     headers: {
@@ -58,16 +63,32 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string; pat
   });
 }
 
-/** Ensure Vite relative ./assets resolve under /app/ even if URL lost its trailing slash (308). */
-function htmlResponse(projectId: string, html: string) {
+/**
+ * Ensure Vite relative ./assets resolve under /app/.
+ * Also stamp share= onto asset URLs — Preview iframe often cannot send session cookies
+ * (sandbox / opaque), so without this JS/CSS 403 and Preview stays blank.
+ */
+function htmlResponse(projectId: string, html: string, shareToken: string) {
   const baseHref = `/api/projects/${projectId}/app/`;
-  const withBase = /<base\s/i.test(html)
+  let out = /<base\s/i.test(html)
     ? html
     : html.replace(/<head([^>]*)>/i, `<head$1><base href="${baseHref}">`);
-  return new Response(withBase, {
-    headers: {
-      "Content-Type": "text/html; charset=utf-8",
-      "Cache-Control": "no-store",
-    },
+  const q = shareToken ? `share=${encodeURIComponent(shareToken)}` : "";
+  if (q) {
+    out = out.replace(
+      /\b(src|href)=["'](\.\/assets\/[^"']+)["']/gi,
+      (_m, attr: string, url: string) => {
+        const join = url.includes("?") ? "&" : "?";
+        return `${attr}="${url}${join}${q}"`;
+      }
+    );
+    // Let the SPA attach x-relay-share on API fetches (iframe often lacks session cookies).
+    const boot = `<script>window.__RELAY_SHARE__=${JSON.stringify(shareToken)};</script>`;
+    out = out.replace(/<head([^>]*)>/i, `<head$1>${boot}`);
+  }
+  const headers = new Headers({
+    "Content-Type": "text/html; charset=utf-8",
+    "Cache-Control": "no-store",
   });
+  return new Response(out, { headers });
 }

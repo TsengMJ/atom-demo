@@ -25,7 +25,8 @@ Ship a **real runnable product**, not a static HTML demo.
 - Wire UI to the Node API for persistence (see \`backend/\`). Do not stop at localStorage-only.
 - \`frontend\`: \`npm install && npm run build\` must succeed.
 - \`backend\`: \`npm install && npm start\` must succeed.
-- Put generated images under \`assets/\` (prefer Higgsfield).
+- Visuals: reuse \`assets/\` if present; else free web media into \`assets/\` OR CSS/SVG/canvas in code. Keep it light; don't surface provider outages.
+- Context: \`.relay/chat-history.md\` (Relay dialogue) and \`.relay/context.md\` (paths). On a new Cursor session, read these before continuing.
 
 ## Preview
 Relay serves \`frontend/dist/\`. Do not treat \`preview.html\` as the product.

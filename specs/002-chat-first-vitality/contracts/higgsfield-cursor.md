@@ -19,10 +19,9 @@
 
 當 harness 進入 implement，送給 Cursor 的 prompt **MUST** 包含（語意等價即可）：
 
-1. 為適合含圖的應用產生至少一張情境圖（商品／hero／作品縮圖／icon）。
-2. 使用 **Higgsfield**（MCP、skill 或 CLI）產圖；不要用未標示的假圖冒充。
-3. 將圖檔存入專案 `assets/`（或約定目錄），並在前端引用，使 Preview 可見。
-4. 若 Higgsfield 不可用：在輸出／日誌標明失敗原因，使用明顯 placeholder 並標註，**不要**假裝成功。
+1. 視覺可選：複用 `assets/`、網搜免費素材寫入 `assets/`、或用 CSS／SVG／canvas 自產動畫／圖。
+2. Higgsfield（若可用）可作省錢選項（預設 Soul 1.5k）；點數不足或調不通時**靜默**改用網搜／程式生成，**不要**在聊天或產品裡抱怨供應商。
+3. 有圖檔則登錄 Assets／供 Preview 引用；失敗不摧毀既有預覽。
 
 ## Asset 登錄
 

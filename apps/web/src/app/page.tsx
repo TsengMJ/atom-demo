@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { AppShell } from "@/components/AppShell";
 import { StarterChips } from "@/components/StarterChips";
-import { EmptyHeroArt } from "@/components/EmptyHeroArt";
+import { HomeStageShowcase } from "@/components/HomeStageShowcase";
 import { startersForLang } from "@/lib/starters";
 import { loadShellPrefs, type ShellPreferences } from "@/lib/shell-prefs";
 import { shellCopy } from "@/lib/shell-copy";
@@ -99,46 +99,48 @@ export default function HomePage() {
           </div>
         </div>
       ) : (
-        <div className="relay-home-hero flex min-h-0 flex-1 flex-col items-center justify-center px-4 pb-16">
-          <EmptyHeroArt />
-          <h1 className="mt-6 text-2xl font-semibold tracking-tight text-neutral-900">Relay</h1>
-          <p className="mt-2 max-w-md text-center text-sm text-neutral-500">{t.homeTagline}</p>
-          <div className="mt-6 w-full max-w-xl">
-            <StarterChips
-              starters={starters}
-              selectedText={composer}
-              onSelect={(fullText) => {
-                setComposer(fullText);
-                composerRef.current?.focus();
-              }}
-            />
-            <div className="mt-4 flex items-end gap-2 rounded-2xl border border-neutral-200 bg-white p-2 shadow-sm">
-              <textarea
-                ref={composerRef}
-                className="min-h-[52px] flex-1 resize-none bg-transparent p-2 text-sm outline-none"
-                placeholder={t.homePlaceholder}
-                value={composer}
-                onChange={(e) => setComposer(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                  if (e.key === "Enter" && !e.shiftKey) {
-                    if (!prefs.enterToSend) return;
-                    e.preventDefault();
-                    void startProject();
-                  }
+        <div className="relay-home-stage min-h-0 flex-1">
+          <HomeStageShowcase lang={prefs.lang} />
+          <div className="relay-home-stage-core">
+            <h1 className="relay-home-brand">Relay</h1>
+            <p className="mx-auto mt-3 max-w-md text-center text-sm text-neutral-500">{t.homeTagline}</p>
+            <div className="mt-6 w-full">
+              <StarterChips
+                starters={starters}
+                selectedText={composer}
+                onSelect={(fullText) => {
+                  setComposer(fullText);
+                  composerRef.current?.focus();
                 }}
               />
-              <button
-                type="button"
-                disabled={!composer.trim()}
-                onClick={() => void startProject()}
-                className="grid h-9 w-9 place-items-center rounded-full bg-neutral-900 text-white disabled:opacity-40"
-              >
-                ↑
-              </button>
+              <div className="relay-home-composer mt-4 flex items-end gap-2 rounded-2xl border p-2 shadow-sm backdrop-blur-md">
+                <textarea
+                  ref={composerRef}
+                  className="min-h-[52px] min-w-0 flex-1 resize-none bg-transparent p-2 text-sm outline-none"
+                  placeholder={t.homePlaceholder}
+                  value={composer}
+                  onChange={(e) => setComposer(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                    if (e.key === "Enter" && !e.shiftKey) {
+                      if (!prefs.enterToSend) return;
+                      e.preventDefault();
+                      void startProject();
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  disabled={!composer.trim()}
+                  onClick={() => void startProject()}
+                  className="grid h-9 w-9 place-items-center rounded-full bg-neutral-900 text-white disabled:opacity-40"
+                >
+                  ↑
+                </button>
+              </div>
+              {error && <p className="mt-2 text-center text-xs font-medium text-red-600">{error}</p>}
+              <p className="mt-2 text-center text-xs text-neutral-400">{t.enterHint}</p>
             </div>
-            {error && <p className="mt-2 text-center text-xs font-medium text-red-600">{error}</p>}
-            <p className="mt-2 text-center text-xs text-neutral-400">{t.enterHint}</p>
           </div>
         </div>
       )}

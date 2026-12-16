@@ -33,7 +33,7 @@ export function isScopeConfirmPhrase(text: string): boolean {
   const t = text.trim();
   if (!t) return false;
   if (
-    /確認以此為構想|確認開始建置|確認並建置|開始建置|開始做|就這樣|可以開始|沒問題.*開始|confirm\s*&?\s*build|looks good.*build/i.test(
+    /確認以此為構想|確認開始建置|確認並建置|開始建置|開始做|就這樣|可以開始|沒問題.*開始|confirm\s*&?\s*build|confirm\s+start\s+build|looks good.*build/i.test(
       t
     )
   ) {

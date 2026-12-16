@@ -19,7 +19,14 @@ export type ScopeSummary = {
   title: string;
 };
 
-export * from "./intent";
+export {
+  classifyIdeaIntent,
+  classifyIdeaIntentFast,
+  buildMockAgentIntent,
+  intentAgentPrompt,
+  parseIntentAgentJson,
+} from "./intent";
+export type { IdeaIntentResult, IdeaIntentInput } from "./intent";
 export {
   detectIdeaKind,
   isScopeConfirmPhrase,

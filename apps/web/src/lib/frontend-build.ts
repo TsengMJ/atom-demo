@@ -59,10 +59,31 @@ export async function installBackendApp(
   return { ok: true, distIndex: "", log: install.log };
 }
 
+export type BuildFrontendOpts = {
+  timeoutMs?: number;
+  onLog?: (line: string) => void;
+  /** Skip npm install when node_modules already present (faster live rebuilds). */
+  skipInstall?: boolean;
+  /** Skip backend install — use during mid-run live preview. */
+  skipBackend?: boolean;
+};
+
+/** True when frontend looks buildable enough to attempt Vite build. */
+export function hasFrontendProject(workspacePath: string): boolean {
+  const frontend = path.join(workspacePath, "frontend");
+  return (
+    fs.existsSync(path.join(frontend, "package.json")) &&
+    (fs.existsSync(path.join(frontend, "index.html")) ||
+      fs.existsSync(path.join(frontend, "src", "main.tsx")) ||
+      fs.existsSync(path.join(frontend, "src", "App.tsx")) ||
+      fs.existsSync(path.join(frontend, "src", "app.tsx")))
+  );
+}
+
 /** Install + build Vite React app in workspace/frontend; also npm install backend when present. */
 export async function buildFrontendApp(
   workspacePath: string,
-  opts?: { timeoutMs?: number; onLog?: (line: string) => void }
+  opts?: BuildFrontendOpts
 ): Promise<BuildResult> {
   const frontend = path.join(workspacePath, "frontend");
   const pkg = path.join(frontend, "package.json");
@@ -73,12 +94,22 @@ export async function buildFrontendApp(
   const timeoutMs = opts?.timeoutMs ?? 300_000;
   const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
 
-  const backendInstall = await installBackendApp(workspacePath, opts);
+  const backendInstall = opts?.skipBackend
+    ? ({ ok: true as const, distIndex: "", log: "backend skipped" } satisfies BuildResult)
+    : await installBackendApp(workspacePath, opts);
 
-  opts?.onLog?.("frontend npm install…");
-  const install = await run(npmCmd, ["install", "--no-fund", "--no-audit"], frontend, Math.min(timeoutMs, 180_000));
-  if (install.code !== 0) {
-    return { ok: false, message: "npm install failed", log: `${backendInstall.log}\n${install.log}` };
+  const nodeModules = path.join(frontend, "node_modules");
+  const canSkipInstall = Boolean(opts?.skipInstall && fs.existsSync(nodeModules));
+  let installLog = "";
+  if (!canSkipInstall) {
+    opts?.onLog?.("frontend npm install…");
+    const install = await run(npmCmd, ["install", "--no-fund", "--no-audit"], frontend, Math.min(timeoutMs, 180_000));
+    installLog = install.log;
+    if (install.code !== 0) {
+      return { ok: false, message: "npm install failed", log: `${backendInstall.log}\n${install.log}` };
+    }
+  } else {
+    opts?.onLog?.("frontend deps present — skip install");
   }
 
   opts?.onLog?.("frontend npm run build…");
@@ -88,17 +119,17 @@ export async function buildFrontendApp(
     return {
       ok: false,
       message: "npm run build failed",
-      log: `${backendInstall.log}\n${install.log}\n${build.log}`,
+      log: `${backendInstall.log}\n${installLog}\n${build.log}`,
     };
   }
   if (!backendInstall.ok) {
     return {
       ok: false,
       message: backendInstall.message,
-      log: `${backendInstall.log}\n${install.log}\n${build.log}`,
+      log: `${backendInstall.log}\n${installLog}\n${build.log}`,
     };
   }
-  return { ok: true, distIndex, log: `${backendInstall.log}\n${install.log}\n${build.log}` };
+  return { ok: true, distIndex, log: `${backendInstall.log}\n${installLog}\n${build.log}` };
 }
 
 export function hasFrontendDist(workspacePath: string): boolean {
@@ -107,4 +138,33 @@ export function hasFrontendDist(workspacePath: string): boolean {
 
 export function frontendDistRoot(workspacePath: string): string {
   return path.join(workspacePath, "frontend", "dist");
+}
+
+/** True when workspace already has a real product scaffold (not empty dirs). */
+export function hasWorkspaceProduct(workspacePath: string): boolean {
+  const pkg = path.join(workspacePath, "frontend", "package.json");
+  const srcRoot = path.join(workspacePath, "frontend", "src");
+  if (!fs.existsSync(pkg) || !fs.existsSync(srcRoot)) return false;
+  let count = 0;
+  const walk = (dir: string) => {
+    if (count >= 2) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (count >= 2) return;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        if (ent.name === "node_modules" || ent.name === "dist") continue;
+        walk(full);
+      } else if (/\.(tsx|jsx|ts|js)$/i.test(ent.name)) {
+        count += 1;
+      }
+    }
+  };
+  walk(srcRoot);
+  return count >= 2;
 }

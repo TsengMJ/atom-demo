@@ -9,10 +9,19 @@
   --line: #e8e8e8;
   --surface: #ffffff;
   --surface-2: #fafafa;
-  --sidebar: #fafafa;
+  /* Distinct from main canvas so rail / projects stay readable */
+  --sidebar: #ebebeb;
+  --sidebar-border: #d4d4d4;
   --primary: #111111;
   --primary-ink: #ffffff;
-  --home-grad: radial-gradient(ellipse at top, #fafafa 0%, #f5f5f5 55%, #eeeeee 100%);
+  --home-grad:
+    radial-gradient(700px 420px at 50% 8%, rgba(255, 255, 255, 0.85), transparent 55%),
+    radial-gradient(ellipse at top, #f7f7f7 0%, #f0f0f0 55%, #eaeaea 100%);
+  --stage-video-filter: saturate(1.22) contrast(1.08) brightness(1.08);
+  --stage-beam: rgba(255, 255, 255, 0.65);
+  --stage-floor: rgba(18, 20, 26, 0.08);
+  --stage-slot-line: rgba(18, 20, 26, 0.12);
+  --stage-slot-shadow: 0 24px 50px rgba(20, 30, 50, 0.18), 0 0 0 1px rgba(255, 255, 255, 0.5);
 }
 
 html,
@@ -26,21 +35,37 @@ body {
   font-family: Inter, ui-sans-serif, system-ui, -apple-system, sans-serif;
 }
 
-/* ── Dark theme (prototype-aligned, FR-019) ── */
+/* Keep html in sync so overscroll / peek doesn't flash light */
+html.theme-dark,
 body.theme-dark {
-  --bg: #171717;
+  color-scheme: dark;
+}
+
+/* ── Dark theme (prototype-aligned, FR-019) ── */
+html.theme-dark,
+body.theme-dark {
+  --bg: #121214;
   --ink: #f5f5f5;
   --muted: #a3a3a3;
-  --line: #333333;
-  --surface: #262626;
-  --surface-2: #1f1f1f;
-  --sidebar: #1f1f1f;
+  --line: #3a3a42;
+  --surface: #26262c;
+  --surface-2: #1c1c22;
+  /* Clearly lighter than stage canvas so projects don't disappear */
+  --sidebar: #25252d;
+  --sidebar-border: #45454f;
   --primary: #f5f5f5;
   --primary-ink: #111111;
-  --home-grad: radial-gradient(ellipse 80% 50% at 50% 0%, #222 0%, #171717 55%, #111 100%);
+  --home-grad:
+    radial-gradient(700px 420px at 50% 12%, rgba(160, 190, 255, 0.14), transparent 60%),
+    radial-gradient(900px 500px at 50% 110%, rgba(120, 160, 255, 0.07), transparent 55%),
+    radial-gradient(ellipse 80% 50% at 50% 0%, #18181f 0%, #101014 55%, #0a0a0e 100%);
+  --stage-video-filter: saturate(1.55) contrast(1.22) brightness(1.32);
+  --stage-beam: rgba(160, 190, 255, 0.18);
+  --stage-floor: rgba(120, 160, 255, 0.08);
+  --stage-slot-line: rgba(255, 255, 255, 0.16);
+  --stage-slot-shadow: 0 30px 60px rgba(0, 0, 0, 0.45), 0 0 40px rgba(160, 190, 255, 0.12);
   background: var(--bg);
   color: var(--ink);
-  color-scheme: dark;
 }
 
 body.theme-dark .bg-white {
@@ -50,6 +75,17 @@ body.theme-dark .bg-white {
 body.theme-dark .bg-neutral-50,
 body.theme-dark .bg-neutral-100 {
   background-color: var(--surface-2) !important;
+}
+
+/* Selected rows / split handle — was leaking light gray in dark mode */
+body.theme-dark .bg-neutral-200,
+body.theme-dark .bg-neutral-200\/80,
+body.theme-dark .hover\:bg-neutral-200\/80:hover {
+  background-color: #3a3a44 !important;
+}
+
+body.theme-dark .hover\:bg-neutral-100:hover {
+  background-color: #33333c !important;
 }
 
 body.theme-dark .text-neutral-900,
@@ -147,6 +183,294 @@ body.theme-dark .text-blue-700 {
   background-image: var(--home-grad);
 }
 
+/* Home Future Stage (prototype D) */
+.relay-home-stage {
+  position: relative;
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  overflow-x: hidden;
+  overflow-y: auto;
+  background-color: var(--bg);
+  background-image:
+    radial-gradient(700px 420px at 50% 10%, var(--stage-beam), transparent 60%),
+    radial-gradient(900px 500px at 50% 120%, var(--stage-floor), transparent 55%),
+    var(--home-grad);
+  perspective: 1400px;
+}
+
+.relay-home-stage-core {
+  position: relative;
+  z-index: 5;
+  isolation: isolate;
+  width: min(640px, 92%);
+  padding: 0 1rem 3rem;
+  margin-top: min(28vh, 240px);
+  text-align: center;
+}
+
+.relay-home-brand {
+  font-family: var(--font-display), "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+  font-size: clamp(2.5rem, 6vw, 3.75rem);
+  font-weight: 600;
+  letter-spacing: -0.03em;
+  line-height: 1;
+  color: var(--ink);
+}
+
+.relay-stage-shelf {
+  position: absolute;
+  top: 4%;
+  left: 50%;
+  z-index: 1;
+  width: min(980px, 100%);
+  max-width: 100%;
+  height: min(360px, 42vh);
+  transform: translateX(-50%) rotateX(18deg);
+  transform-style: preserve-3d;
+  pointer-events: none;
+}
+
+.relay-stage-deck {
+  position: absolute;
+  inset: auto 8% 8% 8%;
+  height: 42%;
+  border-radius: 40% / 18%;
+  background: radial-gradient(ellipse at center, var(--stage-beam), transparent 70%);
+  filter: blur(8px);
+  opacity: 0.9;
+  animation: relay-stage-breathe 5.5s ease-in-out infinite;
+}
+
+.relay-stage-slot {
+  position: absolute;
+  width: min(210px, 22vw);
+  height: min(280px, 34vh);
+  overflow: hidden;
+  border-radius: 18px;
+  border: 1px solid var(--stage-slot-line);
+  background: #0d1018;
+  box-shadow: var(--stage-slot-shadow);
+  transform-style: preserve-3d;
+}
+
+.relay-stage-slot video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  filter: var(--stage-video-filter);
+  animation: relay-stage-ken 12s ease-in-out infinite alternate;
+}
+
+.relay-stage-slot::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.22), transparent 35%, rgba(0, 0, 0, 0.35));
+  mix-blend-mode: soft-light;
+}
+
+.relay-stage-cap {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 10px;
+  z-index: 2;
+  color: #fff;
+  text-align: left;
+  text-shadow: 0 2px 12px rgba(0, 0, 0, 0.55);
+}
+
+.relay-stage-tag {
+  display: inline-block;
+  margin-bottom: 6px;
+  padding: 4px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  background: rgba(0, 0, 0, 0.4);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  backdrop-filter: blur(8px);
+}
+
+.relay-stage-cap strong {
+  display: block;
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.25;
+}
+
+.relay-stage-cap em {
+  display: block;
+  margin-top: 3px;
+  font-size: 11px;
+  font-style: normal;
+  opacity: 0.88;
+}
+
+.relay-stage-s1 {
+  left: 2%;
+  top: 18%;
+  transform: translateZ(40px) rotateY(18deg) rotateZ(-6deg);
+  animation: relay-stage-float-a 8s ease-in-out infinite;
+}
+.relay-stage-s2 {
+  left: 27%;
+  top: 4%;
+  transform: translateZ(80px) rotateY(8deg);
+  animation: relay-stage-float-b 9s ease-in-out infinite;
+}
+.relay-stage-s3 {
+  right: 27%;
+  top: 4%;
+  transform: translateZ(80px) rotateY(-8deg);
+  animation: relay-stage-float-c 8.5s ease-in-out infinite;
+}
+.relay-stage-s4 {
+  right: 2%;
+  top: 18%;
+  transform: translateZ(40px) rotateY(-18deg) rotateZ(6deg);
+  animation: relay-stage-float-d 9.5s ease-in-out infinite;
+}
+
+@keyframes relay-stage-breathe {
+  0%,
+  100% {
+    opacity: 0.55;
+    transform: scaleX(1);
+  }
+  50% {
+    opacity: 0.95;
+    transform: scaleX(1.04);
+  }
+}
+
+@keyframes relay-stage-ken {
+  from {
+    transform: scale(1.04);
+  }
+  to {
+    transform: scale(1.12);
+  }
+}
+
+@keyframes relay-stage-float-a {
+  0%,
+  100% {
+    transform: translateZ(40px) rotateY(18deg) rotateZ(-6deg) translateY(0);
+  }
+  50% {
+    transform: translateZ(40px) rotateY(18deg) rotateZ(-6deg) translateY(-14px);
+  }
+}
+
+@keyframes relay-stage-float-b {
+  0%,
+  100% {
+    transform: translateZ(80px) rotateY(8deg) translateY(0);
+  }
+  50% {
+    transform: translateZ(80px) rotateY(8deg) translateY(-18px);
+  }
+}
+
+@keyframes relay-stage-float-c {
+  0%,
+  100% {
+    transform: translateZ(80px) rotateY(-8deg) translateY(0);
+  }
+  50% {
+    transform: translateZ(80px) rotateY(-8deg) translateY(-16px);
+  }
+}
+
+@keyframes relay-stage-float-d {
+  0%,
+  100% {
+    transform: translateZ(40px) rotateY(-18deg) rotateZ(6deg) translateY(0);
+  }
+  50% {
+    transform: translateZ(40px) rotateY(-18deg) rotateZ(6deg) translateY(-12px);
+  }
+}
+
+@media (max-height: 720px) {
+  .relay-home-stage {
+    justify-content: flex-start;
+  }
+  .relay-home-stage-core {
+    margin-top: 12px;
+  }
+  .relay-stage-shelf {
+    height: min(240px, 32vh);
+  }
+}
+
+@media (max-width: 900px) {
+  .relay-home-stage {
+    justify-content: flex-start;
+    overflow: auto;
+    padding-top: 0.5rem;
+  }
+  .relay-home-stage-core {
+    margin-top: 12px;
+    padding-bottom: 2rem;
+  }
+  .relay-stage-shelf {
+    position: relative;
+    top: auto;
+    left: auto;
+    width: 100%;
+    height: 240px;
+    margin: 8px auto 0;
+    overflow: hidden;
+    transform: none;
+  }
+  .relay-stage-slot {
+    width: min(42%, 42vw);
+    height: 170px;
+  }
+  .relay-stage-s1 {
+    left: 4%;
+    top: 20%;
+    animation: none;
+    transform: rotate(-8deg);
+  }
+  .relay-stage-s2 {
+    left: 28%;
+    top: 4%;
+    animation: none;
+    transform: rotate(4deg);
+  }
+  .relay-stage-s3 {
+    right: 28%;
+    top: 8%;
+    animation: none;
+    transform: rotate(-3deg);
+  }
+  .relay-stage-s4 {
+    right: 4%;
+    top: 24%;
+    animation: none;
+    transform: rotate(7deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .relay-stage-deck,
+  .relay-stage-slot,
+  .relay-stage-slot video {
+    animation: none !important;
+  }
+}
+
 /* Hover washes */
 body.theme-dark .hover\:bg-neutral-50:hover,
 body.theme-dark .hover\:bg-neutral-100:hover,
@@ -172,33 +496,297 @@ body.theme-dark .relay-avatar.text-white {
   color: var(--primary-ink) !important;
 }
 
-/* Rail: sidebar vs active/hover project tiles must stay distinct */
-body.theme-dark .relay-rail {
+/* Rail: sidebar vs canvas + project tiles must stay distinct */
+.relay-rail {
   background-color: var(--sidebar) !important;
+  border-right-color: var(--sidebar-border) !important;
 }
 
-body.theme-dark .relay-rail-item-active {
-  /* Must read clearly against --sidebar (#1f1f1f) in both expanded + icon rail */
-  background-color: #3a3a3a !important;
-  box-shadow: 0 0 0 1px #666666 !important;
+/* Edge drag handle — open / close by dragging */
+.relay-rail-resize {
+  position: absolute;
+  top: 0;
+  right: -4px;
+  z-index: 30;
+  width: 10px;
+  height: 100%;
+  cursor: col-resize;
+  touch-action: none;
+}
+.relay-rail-resize::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 3px;
+  height: 36px;
+  border-radius: 999px;
+  background: transparent;
+  transform: translate(-50%, -50%);
+  transition: background 0.15s ease, height 0.15s ease;
+}
+.relay-rail:hover .relay-rail-resize::after,
+.relay-rail-resize-active::after {
+  background: color-mix(in srgb, var(--ink) 28%, transparent);
+  height: 48px;
+}
+body.theme-dark .relay-rail:hover .relay-rail-resize::after,
+body.theme-dark .relay-rail-resize-active::after {
+  background: rgba(255, 255, 255, 0.35);
+}
+.relay-rail[data-rail-drag="open"]:not(.w-14) {
+  /* keep expanded while dragging toward open */
+}
+.relay-rail[data-rail-drag="closed"].w-14,
+.relay-rail[data-rail-drag="open"].w-14 {
+  outline: 1px dashed color-mix(in srgb, var(--ink) 25%, transparent);
+  outline-offset: -2px;
 }
 
-body.theme-dark .relay-rail-item:not(.relay-rail-item-active):hover {
-  background-color: rgba(255, 255, 255, 0.1) !important;
+/* Create project — neutral (same family as surfaces, not a tint) */
+.relay-rail-new {
+  background-color: var(--surface) !important;
+  border-color: var(--line) !important;
+  color: var(--ink) !important;
+}
+.relay-rail-new:hover {
+  background-color: var(--surface-2) !important;
+}
+
+.relay-tone-swatch {
+  box-shadow: none !important;
+}
+
+/* Per-project fills (tone-0..15). Inset rings — outer shadows get clipped by rail overflow-y-auto. */
+.relay-rail-tone-0 {
+  background-color: #e8eefc !important;
+  box-shadow: inset 0 0 0 1px #9db0e0 !important;
+}
+.relay-rail-tone-1 {
+  background-color: #fce8f0 !important;
+  box-shadow: inset 0 0 0 1px #e0a0b8 !important;
+}
+.relay-rail-tone-2 {
+  background-color: #fff3df !important;
+  box-shadow: inset 0 0 0 1px #e0c080 !important;
+}
+.relay-rail-tone-3 {
+  background-color: #e7f6f4 !important;
+  box-shadow: inset 0 0 0 1px #88c8c0 !important;
+}
+.relay-rail-tone-4 {
+  background-color: #f3e8fc !important;
+  box-shadow: inset 0 0 0 1px #c4a0e0 !important;
+}
+.relay-rail-tone-5 {
+  background-color: #ececec !important;
+  box-shadow: inset 0 0 0 1px #b0b0b0 !important;
+}
+.relay-rail-tone-6 {
+  background-color: #ffedd5 !important;
+  box-shadow: inset 0 0 0 1px #e8a878 !important;
+}
+.relay-rail-tone-7 {
+  background-color: #dcfce7 !important;
+  box-shadow: inset 0 0 0 1px #7bc49a !important;
+}
+.relay-rail-tone-8 {
+  background-color: #e0f2fe !important;
+  box-shadow: inset 0 0 0 1px #7ab8e0 !important;
+}
+.relay-rail-tone-9 {
+  background-color: #ffe4e6 !important;
+  box-shadow: inset 0 0 0 1px #e0909a !important;
+}
+.relay-rail-tone-10 {
+  background-color: #fef9c3 !important;
+  box-shadow: inset 0 0 0 1px #d4c56a !important;
+}
+.relay-rail-tone-11 {
+  background-color: #e0e7ff !important;
+  box-shadow: inset 0 0 0 1px #8a96d8 !important;
+}
+.relay-rail-tone-12 {
+  background-color: #ffddd6 !important;
+  box-shadow: inset 0 0 0 1px #e09080 !important;
+}
+.relay-rail-tone-13 {
+  background-color: #ccfbf1 !important;
+  box-shadow: inset 0 0 0 1px #5eb8a8 !important;
+}
+.relay-rail-tone-14 {
+  background-color: #ede9fe !important;
+  box-shadow: inset 0 0 0 1px #a090d8 !important;
+}
+.relay-rail-tone-15 {
+  background-color: #e2e8f0 !important;
+  box-shadow: inset 0 0 0 1px #94a3b8 !important;
+}
+
+/* Active: soft inset ring (not outer — list overflow clips; not 2px solid — looked like a white frame) */
+.relay-rail-item.relay-rail-item-active {
+  box-shadow: inset 0 0 0 1.5px rgba(17, 17, 17, 0.55) !important;
+  outline: none !important;
+  filter: none;
+}
+.relay-rail-item-row {
+  margin-inline: 1px;
+}
+.relay-rail-item:focus-within {
+  outline: none;
+}
+.relay-rail-item button:focus {
+  outline: none;
+}
+.relay-rail-item button:focus-visible {
+  outline: none;
+}
+
+/* Preview Web/Mobile segmented control — keep active fill inside the pill */
+.relay-seg {
+  overflow: hidden;
+  line-height: 1;
+}
+.relay-seg-btn {
+  line-height: 1.25;
+  border: 0;
+  background: transparent;
+}
+.relay-seg-active {
+  background-color: #111111 !important;
+  color: #ffffff !important;
+}
+
+.relay-rail-tip {
+  background-color: #171717 !important;
+  color: #f5f5f5 !important;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.28) !important;
+}
+
+.relay-rail-tip-sub {
+  color: #a3a3a3 !important;
+}
+
+.relay-home-composer {
+  border-color: var(--line) !important;
+  background-color: color-mix(in srgb, var(--surface) 92%, transparent) !important;
 }
 
 body.theme-dark .relay-rail-new {
-  background-color: #2c2c2c !important;
-  border-color: #555555 !important;
+  background-color: #2c2c34 !important;
+  border-color: #55555f !important;
+  color: #f0f0f5 !important;
+}
+body.theme-dark .relay-rail-new:hover {
+  background-color: #36363f !important;
+}
+body.theme-dark .relay-tone-swatch.border-neutral-900 {
+  border-color: #f5f5f5 !important;
 }
 
-body.theme-dark .relay-rail-new:hover {
-  background-color: #383838 !important;
+body.theme-dark .relay-rail-tone-0 {
+  background-color: #2a3348 !important;
+  box-shadow: inset 0 0 0 1px #5a6f9a !important;
+}
+body.theme-dark .relay-rail-tone-1 {
+  background-color: #482a38 !important;
+  box-shadow: inset 0 0 0 1px #9a5a72 !important;
+}
+body.theme-dark .relay-rail-tone-2 {
+  background-color: #483a28 !important;
+  box-shadow: inset 0 0 0 1px #9a7a4a !important;
+}
+body.theme-dark .relay-rail-tone-3 {
+  background-color: #284240 !important;
+  box-shadow: inset 0 0 0 1px #4a8a82 !important;
+}
+body.theme-dark .relay-rail-tone-4 {
+  background-color: #3a2a48 !important;
+  box-shadow: inset 0 0 0 1px #7a5a9a !important;
+}
+body.theme-dark .relay-rail-tone-5 {
+  background-color: #35353f !important;
+  box-shadow: inset 0 0 0 1px #6a6a76 !important;
+}
+body.theme-dark .relay-rail-tone-6 {
+  background-color: #4a3220 !important;
+  box-shadow: inset 0 0 0 1px #a07048 !important;
+}
+body.theme-dark .relay-rail-tone-7 {
+  background-color: #1f3d2c !important;
+  box-shadow: inset 0 0 0 1px #4a8f68 !important;
+}
+body.theme-dark .relay-rail-tone-8 {
+  background-color: #1e3348 !important;
+  box-shadow: inset 0 0 0 1px #4a7fa8 !important;
+}
+body.theme-dark .relay-rail-tone-9 {
+  background-color: #482428 !important;
+  box-shadow: inset 0 0 0 1px #a05868 !important;
+}
+body.theme-dark .relay-rail-tone-10 {
+  background-color: #3d3a1c !important;
+  box-shadow: inset 0 0 0 1px #9a9040 !important;
+}
+body.theme-dark .relay-rail-tone-11 {
+  background-color: #2a2f4a !important;
+  box-shadow: inset 0 0 0 1px #5a68a0 !important;
+}
+body.theme-dark .relay-rail-tone-12 {
+  background-color: #4a2824 !important;
+  box-shadow: inset 0 0 0 1px #a06058 !important;
+}
+body.theme-dark .relay-rail-tone-13 {
+  background-color: #1a3d38 !important;
+  box-shadow: inset 0 0 0 1px #3a9080 !important;
+}
+body.theme-dark .relay-rail-tone-14 {
+  background-color: #322848 !important;
+  box-shadow: inset 0 0 0 1px #7060a0 !important;
+}
+body.theme-dark .relay-rail-tone-15 {
+  background-color: #2a3038 !important;
+  box-shadow: inset 0 0 0 1px #607080 !important;
+}
+
+body.theme-dark .relay-rail-item.relay-rail-item-active {
+  /* Soft light inset — readable selection without clipped outer ring / harsh white frame */
+  box-shadow: inset 0 0 0 1.5px rgba(240, 240, 245, 0.42) !important;
+  filter: none !important;
+}
+
+body.theme-dark .relay-seg {
+  border-color: var(--line) !important;
+  background-color: var(--surface-2) !important;
+}
+body.theme-dark .relay-seg-btn {
+  color: var(--muted) !important;
+}
+body.theme-dark .relay-seg-active {
+  /* Dedicated active chip — avoid bg-neutral-900 remap (was a harsh white bleed) */
+  background-color: #f0f0f5 !important;
+  color: #111111 !important;
 }
 
 body.theme-dark .relay-rail-new-plus {
   background-color: var(--primary) !important;
   color: var(--primary-ink) !important;
+}
+
+/* Keep tip elevated dark — do NOT follow bg-neutral-900 invert */
+body.theme-dark .relay-rail-tip {
+  background-color: #2e2e36 !important;
+  color: #f5f5f5 !important;
+  box-shadow: 0 0 0 1px #55555f, 0 16px 36px rgba(0, 0, 0, 0.55) !important;
+}
+
+body.theme-dark .relay-rail-tip-sub {
+  color: #b0b0b8 !important;
+}
+
+body.theme-dark .relay-home-composer {
+  background-color: rgba(30, 30, 38, 0.88) !important;
+  border-color: #4a4a54 !important;
 }
 
 /* Project cards on /projects — separate from page bg */
@@ -235,12 +823,19 @@ body.theme-dark [role="separator"] {
   background-color: var(--line) !important;
 }
 
-body.theme-dark input,
-body.theme-dark textarea,
+body.theme-dark input:not(.bg-transparent),
+body.theme-dark textarea:not(.bg-transparent),
 body.theme-dark select {
   background-color: var(--surface-2) !important;
   color: var(--ink) !important;
   border-color: var(--line) !important;
+}
+
+/* Explicit transparent composers must stay transparent inside their shell */
+body.theme-dark textarea.bg-transparent,
+body.theme-dark input.bg-transparent {
+  background-color: transparent !important;
+  border-color: transparent !important;
 }
 
 body.theme-dark input:disabled,

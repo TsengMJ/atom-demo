@@ -31,10 +31,20 @@ type RunWithRetryResult =
 
 ```bash
 cd "$WORKSPACE"
-agent -p --force --trust --output-format stream-json "$PROMPT"
+# Prefer project-bound chat: create once via `agent create-chat`, then resume
+agent -p --force --trust --resume "$CHAT_ID" --output-format stream-json "$PROMPT"
 ```
 
-環境：`CURSOR_API_KEY` 必填（僅伺服器）。
+環境：本機已登入的 `agent` CLI 即可（可選 `CURSOR_API_KEY`）。
+
+### Project ↔ Cursor session
+
+| 行為 | 要求 |
+|------|------|
+| 每專案一個 `cursor_chat_id` | 持久化於 Relay store |
+| 重試／接續 | 優先 `--resume <cursor_chat_id>` |
+| Resume 失敗 | `agent create-chat` 開新 session 寫回專案；prompt 指引讀 `.relay/chat-history.md` 與 workspace 路徑 |
+| 產物 | 每次呼叫前寫入 `.relay/chat-history.md`、`.relay/context.md` |
 
 ## Retry policy
 

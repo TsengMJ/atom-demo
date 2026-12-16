@@ -163,7 +163,7 @@ export function AppShell({
   }
 
   return (
-    <div className={`flex min-h-screen ${prefs.theme === "dark" || (typeof document !== "undefined" && document.body.classList.contains("theme-dark")) ? "" : ""}`}>
+    <div className="flex h-dvh overflow-hidden">
       <ProjectRail
         projects={projects}
         activeId={activeProjectId}
@@ -185,7 +185,13 @@ export function AppShell({
         onDelete={deleteProject}
         onOpenAllProjects={() => router.push("/projects")}
       />
-      <div className="flex min-w-0 flex-1 flex-col">{children}</div>
+      <div
+        className={`flex min-h-0 min-w-0 flex-1 flex-col ${
+          variant === "workspace" ? "overflow-hidden" : "overflow-auto"
+        }`}
+      >
+        {children}
+      </div>
       {sheetOpen && (
         <SettingsSheet
           initialPage={sheetPage}

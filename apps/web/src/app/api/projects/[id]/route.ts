@@ -7,8 +7,10 @@ import {
   latestRun,
   setProjectTitle,
   deleteProject,
+  getProject,
 } from "@/lib/projects";
 import { getAssetPipelineReadiness } from "@/lib/asset-pipeline";
+import { hasFrontendDist, hasWorkspaceProduct } from "@/lib/frontend-build";
 import { STARTERS } from "@/lib/starters";
 import { assertProjectAccess, assertOwnerWrite, accessDenied } from "@/lib/access";
 import { limitExpensive } from "@/lib/rate-limit";
@@ -27,6 +29,8 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
   const run = latestRun(id) || null;
   const messages = listMessages(id);
   const emptyChat = !messages.some((m) => m.role === "user");
+  const full = getProject(id);
+  const workspacePath = full?.workspace_path || "";
   const publicRun = run
     ? {
         id: run.id,
@@ -48,6 +52,8 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
     ui: {
       emptyChat,
       starters: STARTERS,
+      hasFrontendDist: workspacePath ? hasFrontendDist(workspacePath) : false,
+      hasWorkspaceProduct: workspacePath ? hasWorkspaceProduct(workspacePath) : false,
     },
     assetPipeline: { ready: getAssetPipelineReadiness().ready, provider: "higgsfield" as const },
   });

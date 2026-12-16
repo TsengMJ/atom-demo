@@ -11,6 +11,8 @@ export type Project = {
   workspace_path: string;
   /** Browser visitor cookie id — filters dashboard "my projects" */
   owner_visitor_id?: string | null;
+  /** Cursor Agent CLI chat/session id bound to this project */
+  cursor_chat_id?: string | null;
   created_at: string;
   updated_at: string;
 };

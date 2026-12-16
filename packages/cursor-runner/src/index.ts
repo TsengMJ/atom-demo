@@ -1,9 +1,13 @@
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+
 export type ErrorClass = "network" | "timeout" | "heartbeat" | "crash" | "unknown";
 
 export type RunnerEvent =
   | { type: "attempt_started"; attemptNo: number }
   | { type: "heartbeat"; at: string; source: "stdout" | "stream" | "fs" }
   | { type: "log"; line: string }
+  | { type: "session"; chatId: string }
   | { type: "attempt_succeeded"; attemptNo: number }
   | { type: "attempt_failed"; attemptNo: number; errorClass: ErrorClass; retryable: boolean; message: string };
 
@@ -15,6 +19,8 @@ export type StartAttemptInput = {
   attemptNo: number;
   heartbeatTimeoutMs: number;
   hardTimeoutMs: number;
+  /** Cursor Agent chat/session id — passed as `--resume <id>` */
+  chatId?: string | null;
 };
 
 export type RunWithRetryOptions = {
@@ -48,7 +54,47 @@ function classifyMessage(msg: string): { errorClass: ErrorClass; retryable: bool
   if (/quota|unauthorized|forbidden|api key/.test(m)) {
     return { errorClass: "unknown", retryable: false };
   }
+  if (/session not found|chat not found|unable to resume|invalid chat|unknown chat|resume failed/.test(m)) {
+    return { errorClass: "crash", retryable: true };
+  }
   return { errorClass: "crash", retryable: true };
+}
+
+/** Create an empty Cursor chat and return its id. */
+export async function createCursorChat(): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = spawn("agent", ["create-chat"], {
+      env: { ...process.env },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let out = "";
+    let err = "";
+    child.stdout?.on("data", (b: Buffer) => {
+      out += b.toString();
+    });
+    child.stderr?.on("data", (b: Buffer) => {
+      err += b.toString();
+    });
+    child.on("error", reject);
+    child.on("close", (code) => {
+      const id = out.trim().split(/\s+/)[0] || "";
+      if (code === 0 && /^[0-9a-f-]{16,}$/i.test(id)) {
+        resolve(id);
+        return;
+      }
+      reject(new Error(`agent create-chat failed (code ${code}): ${(err || out).slice(0, 300)}`));
+    });
+  });
+}
+
+export function extractSessionIdFromLine(line: string): string | null {
+  try {
+    const j = JSON.parse(line) as { session_id?: string };
+    if (typeof j.session_id === "string" && j.session_id.trim()) return j.session_id.trim();
+  } catch {
+    /* not json */
+  }
+  return null;
 }
 
 /** Real CLI attempt — spawn `agent -p --force` with heartbeat watchdog */
@@ -57,9 +103,6 @@ export async function executeCursorCliAttempt(
   onEvent: (e: RunnerEvent) => void,
   signal: AbortSignal
 ): Promise<{ ok: true } | { ok: false; errorClass: ErrorClass; message: string; retryable: boolean }> {
-  const { spawn } = await import("node:child_process");
-  const fs = await import("node:fs");
-
   return new Promise((resolve) => {
     let settled = false;
     let lastBeat = Date.now();
@@ -72,15 +115,17 @@ export async function executeCursorCliAttempt(
         .replace(/((?:CURSOR_API_KEY|HF_TOKEN|API[_-]?KEY|TOKEN|SECRET)\s*[=:]\s*)\S+/gi, "$1***")
         .replace(/\/Users\/[^\s/]+/g, "/Users/***");
 
-    const child = spawn(
-      "agent",
-      ["-p", "--force", "--trust", "--output-format", "stream-json", input.prompt],
-      {
-        cwd: input.workspacePath,
-        env: childEnv,
-        stdio: ["ignore", "pipe", "pipe"] as const,
-      }
-    );
+    const args = ["-p", "--force", "--trust", "--output-format", "stream-json"];
+    if (input.chatId?.trim()) {
+      args.push("--resume", input.chatId.trim());
+    }
+    args.push(input.prompt);
+
+    const child = spawn("agent", args, {
+      cwd: input.workspacePath,
+      env: childEnv,
+      stdio: ["ignore", "pipe", "pipe"] as const,
+    });
 
     const finish = (
       result: { ok: true } | { ok: false; errorClass: ErrorClass; message: string; retryable: boolean }
@@ -103,6 +148,7 @@ export async function executeCursorCliAttempt(
     };
 
     let stdoutBuf = "";
+    let sawSession = false;
     const emitChunk = (chunk: string) => {
       const redacted = redact(chunk);
       beat("stdout");
@@ -112,7 +158,15 @@ export async function executeCursorCliAttempt(
       stdoutBuf = parts.pop() || "";
       for (const line of parts) {
         const t = line.trim();
-        if (t) onEvent({ type: "log", line: t.slice(0, 800) });
+        if (!t) continue;
+        if (!sawSession) {
+          const sid = extractSessionIdFromLine(t);
+          if (sid) {
+            sawSession = true;
+            onEvent({ type: "session", chatId: sid });
+          }
+        }
+        onEvent({ type: "log", line: t.slice(0, 800) });
       }
     };
     child.stdout?.on("data", (buf: Buffer) => emitChunk(buf.toString()));
@@ -156,7 +210,13 @@ export async function executeCursorCliAttempt(
     child.on("close", (code) => {
       if (settled) return;
       const tail = stdoutBuf.trim();
-      if (tail) onEvent({ type: "log", line: redact(tail).slice(0, 800) });
+      if (tail) {
+        if (!sawSession) {
+          const sid = extractSessionIdFromLine(tail);
+          if (sid) onEvent({ type: "session", chatId: sid });
+        }
+        onEvent({ type: "log", line: redact(tail).slice(0, 800) });
+      }
       stdoutBuf = "";
       if (code === 0) finish({ ok: true });
       else {
