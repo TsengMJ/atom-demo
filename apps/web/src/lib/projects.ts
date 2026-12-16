@@ -84,6 +84,13 @@ import {
   requeueDrainingSteer,
   STEER_MAX_MESSAGE_CHARS,
 } from "./soft-steer";
+import {
+  formatUiQaRemediationPrompt,
+  runPreviewUiQa,
+  uiQaEnabled,
+  uiQaNeedsRemediation,
+} from "./ui-qa";
+
 function bindCursorSessionEvents(projectId: string, onEvent: (e: RunnerEvent) => void) {
   return (e: RunnerEvent) => {
     if (e.type === "session" && e.chatId) updateProjectCursorChat(projectId, e.chatId);

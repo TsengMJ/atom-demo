@@ -140,6 +140,7 @@ Detected for this idea: frontend=${stack.frontend}, backend=${stack.backend}.
 - Before \`preview.html\`: research 2–4 mainstream similar products; write \`.relay/presentation-research.md\`.
 - Then write root \`preview.html\` applying those presentation decisions (credible, media-backed; interim Preview).
 - Then ship Vite \`frontend/dist/\` with the same quality — do not stop at a sparse HTML shell.
+- Responsive Web + H5 (~1280 / ~390): no horizontal overflow. Relay may browser-QA Preview after build and ask you to fix findings.
 `;
 
   return { files, assetNote: "Call relay-asset-gen for icon.png" };
