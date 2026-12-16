@@ -80,30 +80,34 @@ export function resolveProductStack(idea: string, clarifications: string[] = [])
   return { frontend, backend, userConstrained, notes };
 }
 
+/** Outcome-oriented scope lines for user-visible / scope.md Build lists (avoid framework name-dropping). */
 export function defaultStackScopeLines(stack: DetectedStack = resolveProductStack("")): string[] {
-  const fe =
-    stack.frontend === DEFAULT_FRONTEND.label
-      ? DEFAULT_FRONTEND.detail
-      : `Frontend: ${stack.frontend}`;
+  if (stack.userConstrained) {
+    const fe = `介面：${stack.frontend}`;
+    const be =
+      stack.backend === "none" ? "本輪不做資料留存服務" : `資料留存：${stack.backend}`;
+    return [fe, be];
+  }
   const be =
-    stack.backend === "none"
-      ? "Frontend-only (no product API)"
-      : stack.backend === DEFAULT_BACKEND.label
-        ? DEFAULT_BACKEND.detail
-        : `Backend: ${stack.backend}`;
-  return [fe, be];
+    stack.backend === "none" ? "本輪先做到畫面上可操作" : "關鍵資料可留存並重新整理後仍在";
+  return ["可互動的完整產品介面", be];
 }
 
+/** Agent-only implementation policy. Never paste framework names into user-facing chat. */
 export function stackPolicyForPrompt(idea: string, clarifications: string[] = []): string {
   const stack = resolveProductStack(idea, clarifications);
+  const voice =
+    `USER-FACING CHAT VOICE: talk about product outcomes (可預覽、流程、資料留存、品牌呈現). Do NOT emphasize programming languages or frameworks (React, Vue, Node, Express, TypeScript, Vite, etc.) unless the user explicitly asked about tech.`;
   if (stack.userConstrained) {
     return [
-      `User constrained stack → frontend: ${stack.frontend}; backend: ${stack.backend}.`,
-      `Respect that choice. Still ship a real product (UI + persistence/API when backend ≠ none), not a static demo shell.`,
+      voice,
+      `Internal stack constraint → frontend: ${stack.frontend}; backend: ${stack.backend}. Respect it when implementing.`,
+      `Still ship a real product (UI + persistence when backend ≠ none), not a static demo shell.`,
     ].join("\n");
   }
   return [
-    `Default stack (user did not constrain languages): frontend React (Vite+TS under frontend/), backend Node.js (Express under backend/).`,
-    `Ship a real product: React UI talks to the Node API for persistence. Do NOT ship HTML-only shells or frontend-only localStorage as the final product unless the user asked for frontend-only.`,
+    voice,
+    `Internal default (do not lecture the user about this): implement with React (Vite+TS) under frontend/ and Node (Express) under backend/.`,
+    `Ship a real product with UI talking to a persistence API. Do NOT ship HTML-only shells or localStorage-only as the final product unless the user asked for frontend-only.`,
   ].join("\n");
 }

@@ -37,13 +37,23 @@ export function rateLimit(
 const MAX_GLOBAL_RUNS = Number(process.env.RELAY_MAX_GLOBAL_RUNS || 3);
 const MAX_IP_RUNS = Number(process.env.RELAY_MAX_IP_RUNS || 1);
 
+function runSlotBusyReason(kind: "ip" | "global"): string {
+  if (kind === "ip") {
+    if (MAX_IP_RUNS <= 1) {
+      return "目前已有其他專案正在建置中。同一時間只能進行一個建置，請等它完成後再開始。";
+    }
+    return `目前已有 ${MAX_IP_RUNS} 個專案正在建置中（已達上限）。請等其中一個完成後再開始。`;
+  }
+  return "伺服器建置名額已滿，請稍候再試。";
+}
+
 export function tryAcquireRunSlot(ip: string): { ok: true; release: () => void } | { ok: false; reason: string } {
   const mine = runSlots.get(ip) || 0;
   if (globalRuns >= MAX_GLOBAL_RUNS) {
-    return { ok: false, reason: `Global run limit (${MAX_GLOBAL_RUNS}) reached` };
+    return { ok: false, reason: runSlotBusyReason("global") };
   }
   if (mine >= MAX_IP_RUNS) {
-    return { ok: false, reason: `Per-IP run limit (${MAX_IP_RUNS}) reached` };
+    return { ok: false, reason: runSlotBusyReason("ip") };
   }
   globalRuns += 1;
   runSlots.set(ip, mine + 1);

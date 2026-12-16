@@ -155,4 +155,45 @@ describe("soft-steer postMessage", () => {
     }
     expect(listPendingSteer("p-busy")).toHaveLength(0);
   });
+
+  it("idempotency key replays steer enqueue", async () => {
+    const { postMessage } = await import("./projects");
+    withDb((db) => {
+      db.projects.push({
+        id: "p-idem",
+        title: "t",
+        idea: "電商頁",
+        status: "running",
+        share_token: "s",
+        workspace_path: dir,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      });
+    });
+    beginCursorTurn("p-idem", "implement", { runId: "run1" });
+    const a = postMessage("p-idem", "請改藍色主題配色", "idem-1");
+    const b = postMessage("p-idem", "請改藍色主題配色", "idem-1");
+    expect(a).toMatchObject({ steered: true });
+    expect(b).toMatchObject({ steered: true, replay: true, messageId: a.messageId });
+    expect(listPendingSteer("p-idem")).toHaveLength(1);
+  });
+
+  it("blocks reading .relay via readFileSafe", async () => {
+    const { readFileSafe } = await import("./projects");
+    fs.mkdirSync(path.join(dir, ".relay"), { recursive: true });
+    fs.writeFileSync(path.join(dir, ".relay", "context.md"), "secret", "utf8");
+    withDb((db) => {
+      db.projects.push({
+        id: "p-relay",
+        title: "t",
+        idea: "i",
+        status: "ready",
+        share_token: "s",
+        workspace_path: dir,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      });
+    });
+    expect(() => readFileSafe("p-relay", ".relay/context.md")).toThrow(/Forbidden/);
+  });
 });

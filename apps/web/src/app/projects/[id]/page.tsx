@@ -340,8 +340,8 @@ export default function ProjectWorkspacePage() {
     return () => clearInterval(t);
   }, [bootstrapped, clarifyPending, load]);
 
-  // While implementing: refresh Code tree. Preview remounts only on SSE `preview` events —
-  // do NOT bump previewRev on a timer (that hard-reloads the iframe and causes flicker).
+  // While implementing: poll messages (SSE can miss the live steps bubble) + refresh Code tree.
+  // Preview remounts only on SSE `preview` events — do NOT bump previewRev on a timer.
   useEffect(() => {
     const running =
       project?.status === "running" ||
@@ -349,11 +349,13 @@ export default function ProjectWorkspacePage() {
       project?.status === "queued" ||
       String(statusNote).toLowerCase().startsWith("auto-retry");
     if (!bootstrapped || !running) return;
+    void load();
     const t = setInterval(() => {
+      void load();
       if (panel === "code") setFilesRev((n) => n + 1);
-    }, 2500);
+    }, 2000);
     return () => clearInterval(t);
-  }, [bootstrapped, project?.status, statusNote, panel]);
+  }, [bootstrapped, project?.status, statusNote, panel, load]);
 
   useEffect(() => {
     const seq = loadSeqRef.current;
@@ -1066,7 +1068,7 @@ export default function ProjectWorkspacePage() {
                               d="M4 12a8 8 0 018-8V2C5.373 2 0 7.373 0 14h2zm2 5.291A7.962 7.962 0 014 12H2c0 3.042 1.135 5.824 3 7.938l1-1.647z"
                             />
                           </svg>
-                          <p className="mt-4 text-sm font-medium text-neutral-700">正在等前端產出…</p>
+                          <p className="mt-4 text-sm font-medium text-neutral-700">正在等預覽產出…</p>
                           <p className="mt-1 text-xs text-neutral-500">寫入後會建置；Preview 僅在產物變更時更新，不會一直重載</p>
                         </>
                       )}

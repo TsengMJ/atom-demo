@@ -15,6 +15,11 @@ export type Project = {
   cursor_chat_id?: string | null;
   /** Per-project Express listen port (Preview /backend proxy). */
   backend_port?: number | null;
+  /**
+   * A/B quality experiment arm:
+   * control | gate | scope | scaffold | process
+   */
+  ab_variant?: string | null;
   created_at: string;
   updated_at: string;
 };
@@ -102,6 +107,8 @@ export type SteerQueueItem = {
   status: "pending" | "draining" | "done" | "discarded";
   bound_run_id: string | null;
   bound_turn_kind: string | null;
+  /** Client idempotency key for mid-turn enqueue dedupe */
+  idempotency_key?: string | null;
 };
 
 export type DbFile = {

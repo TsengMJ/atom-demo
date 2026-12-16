@@ -7,8 +7,8 @@ describe("stack defaults", () => {
     expect(s.frontend).toBe("React");
     expect(s.backend).toBe("Node.js");
     expect(s.userConstrained).toBe(false);
-    expect(defaultStackScopeLines(s).join(" ")).toMatch(/React/);
-    expect(defaultStackScopeLines(s).join(" ")).toMatch(/Node/);
+    expect(defaultStackScopeLines(s).join(" ")).toMatch(/介面|留存/);
+    expect(defaultStackScopeLines(s).join(" ")).not.toMatch(/Vite \+|Express/);
   });
 
   it("respects Vue + Python constraints", () => {
@@ -24,8 +24,11 @@ describe("stack defaults", () => {
     expect(s.userConstrained).toBe(true);
   });
 
-  it("prompt policy mentions defaults", () => {
-    expect(stackPolicyForPrompt("做一個商店")).toMatch(/React/);
-    expect(stackPolicyForPrompt("做一個商店")).toMatch(/Node/);
+  it("prompt policy keeps internal defaults but forbids lecturing users about frameworks", () => {
+    const p = stackPolicyForPrompt("做一個商店");
+    expect(p).toMatch(/USER-FACING CHAT VOICE/);
+    expect(p).toMatch(/Internal default/);
+    expect(p).toMatch(/React/);
+    expect(p).toMatch(/Node/);
   });
 });

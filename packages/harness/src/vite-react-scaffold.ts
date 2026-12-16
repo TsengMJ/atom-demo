@@ -28,8 +28,10 @@ Ship a **real runnable product**, not a static HTML demo.
 - Visuals: MUST wire files listed in \`assets/MEDIA_PLAN.json\` (and other \`assets/*\`) into the UI. Prefer stock web media already seeded; else fetch free stock into \`assets/\` OR invent CSS/SVG/canvas. Never call Higgsfield / paid image APIs. Never leave seeded hero/product/work files unused.
 - Context: \`.relay/chat-history.md\` (Relay dialogue) and \`.relay/context.md\` (paths). On a new Cursor session, read these before continuing.
 
-## Preview
-Write root \`preview.html\` first as an interactive HTML prototype so Relay can show something immediately. Then ship \`frontend/dist/\` (Vite) — Preview prefers dist when ready. \`preview.html\` is interim only, not the final product.
+## Preview & presentation research
+1. **Before** \`preview.html\`: research 2–4 mainstream similar products; write \`.relay/presentation-research.md\` (references, layout/visual patterns, concrete decisions).
+2. Write root \`preview.html\` that applies those decisions — credible first viewport, real media from \`assets/\`, not a sparse toy form. Interim only.
+3. Ship \`frontend/dist/\` (Vite) with the same presentation quality — Preview prefers dist when ready.
 `,
 
     "README.md": `# ${title}
@@ -175,32 +177,36 @@ button, input, textarea {
 }
 `,
 
-    "frontend/src/lib/relay.ts": `/** Talk to Relay host APIs via parent postMessage (opaque iframe safe). */
-export type RelayApiOptions = { method?: string; body?: unknown; projectId?: string };
+    "frontend/src/lib/api.ts": `declare global {
+  interface Window {
+    __RELAY_SHARE__?: string;
+  }
+}
 
-export function relayApi<T = unknown>(path: string, options: RelayApiOptions = {}): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const id = "r" + Math.random().toString(36).slice(2);
-    const onMsg = (ev: MessageEvent) => {
-      const d = ev.data;
-      if (!d || d.type !== "relay-preview-result" || d.id !== id) return;
-      window.removeEventListener("message", onMsg);
-      if (d.ok) resolve(d.body as T);
-      else reject(new Error(d.error || "fail"));
-    };
-    window.addEventListener("message", onMsg);
-    parent.postMessage(
-      {
-        type: "relay-preview-request",
-        id,
-        projectId: options.projectId || "",
-        path,
-        method: options.method || "GET",
-        body: options.body ?? null,
-      },
-      "*"
-    );
-  });
+/** Relay Preview: /api/projects/:id/backend. Local Vite: 127.0.0.1:PORT. */
+export function getApiBase(): string {
+  const m = window.location.pathname.match(/\\/api\\/projects\\/([^/]+)\\/app/);
+  if (m?.[1]) return \`/api/projects/\${m[1]}/backend\`;
+  const port = (import.meta as { env?: { VITE_API_PORT?: string } }).env?.VITE_API_PORT || "8787";
+  return \`http://127.0.0.1:\${port}\`;
+}
+
+export async function apiFetch<T = unknown>(path: string, init: RequestInit = {}): Promise<T> {
+  const headers = new Headers(init.headers || {});
+  const share = typeof window !== "undefined" ? window.__RELAY_SHARE__ : "";
+  if (share) headers.set("x-relay-share", share);
+  if (init.body != null && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+  const url = \`\${getApiBase()}/\${String(path).replace(/^\\//, "")}\`;
+  const res = await fetch(url, { ...init, headers, credentials: "same-origin" });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = (data as { error?: string | { message?: string } }).error;
+    const msg = typeof err === "string" ? err : err?.message || \`http_\${res.status}\`;
+    throw new Error(msg);
+  }
+  return data as T;
 }
 `,
 
@@ -208,9 +214,9 @@ export function relayApi<T = unknown>(path: string, options: RelayApiOptions = {
 export const TITLE = ${titleJson};
 `,
 
-    "frontend/src/App.tsx": `import { useEffect, useMemo, useState } from "react";
+    "frontend/src/App.tsx": `import { useEffect, useState } from "react";
 import { IDEA, TITLE } from "./lib/idea";
-import { relayApi } from "./lib/relay";
+import { apiFetch } from "./lib/api";
 
 type Item = { id: string; text: string; createdAt: string };
 
@@ -220,37 +226,15 @@ export default function App() {
   const [items, setItems] = useState<Item[]>([]);
   const [note, setNote] = useState("");
   const [ready, setReady] = useState(false);
-  const projectId = useMemo(() => {
-    const m = location.pathname.match(/\\/api\\/projects\\/([^/]+)\\//);
-    return m?.[1] || "";
-  }, []);
-
-  const api = (path: string, options?: { method?: string; body?: unknown }) => {
-    if (!projectId) {
-      // Local Vite-only fallback (Preview uses Relay /backend or /product-api when projectId is present).
-      return fetch(\`http://127.0.0.1:8787/\${path.replace(/^\\//, "")}\`, {
-        method: options?.method || "GET",
-        headers: options?.body != null ? { "Content-Type": "application/json" } : undefined,
-        body: options?.body != null ? JSON.stringify(options.body) : undefined,
-      }).then(async (r) => {
-        if (!r.ok) throw new Error("api_fail");
-        return r.json();
-      });
-    }
-    return relayApi(\`/api/projects/\${projectId}/product-api/\${path.replace(/^\\//, "")}\`, {
-      ...options,
-      projectId,
-    });
-  };
 
   useEffect(() => {
     let cancelled = false;
     (async () => {
       try {
-        const remote = (await api("api/items")) as { items?: Item[] };
+        const remote = await apiFetch<{ items?: Item[] }>("api/items");
         if (!cancelled) setItems(remote.items || []);
       } catch {
-        /* first paint */
+        /* first paint — backend may still be starting */
       } finally {
         if (!cancelled) setReady(true);
       }
@@ -258,14 +242,17 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [projectId]);
+  }, []);
 
   async function addItem() {
     const t = note.trim();
     if (!t) return;
     setNote("");
     try {
-      const item = (await api("api/items", { method: "POST", body: { text: t, email } })) as Item;
+      const item = await apiFetch<Item>("api/items", {
+        method: "POST",
+        body: JSON.stringify({ text: t, email }),
+      });
       setItems((prev) => [item, ...prev]);
       if (email) setJoined(true);
     } catch {
@@ -282,7 +269,7 @@ export default function App() {
           color: "#fff",
         }}
       >
-        <p style={{ opacity: 0.7, margin: 0, fontSize: 13 }}>React + Node.js product</p>
+        <p style={{ opacity: 0.7, margin: 0, fontSize: 13 }}>可預覽產品骨架</p>
         <h1 style={{ margin: "8px 0 12px", fontSize: 36, letterSpacing: "-0.03em" }}>{TITLE}</h1>
         <p style={{ margin: 0, maxWidth: 560, opacity: 0.85 }}>{IDEA}</p>
       </header>
@@ -299,7 +286,7 @@ export default function App() {
         >
           <h2 style={{ marginTop: 0, fontSize: 18 }}>開始使用</h2>
           <p style={{ color: "#666", fontSize: 14 }}>
-            骨架：React UI → Node API（backend/）。請改成符合構想的完整產品流程。
+            骨架：請改成符合構想的完整產品流程（介面＋可留存資料）。
           </p>
           <label style={{ display: "block", fontSize: 13, color: "#666" }}>Email</label>
           <input

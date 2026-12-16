@@ -183,7 +183,9 @@ body.theme-dark .text-blue-700 {
   background-image: var(--home-grad);
 }
 
-/* Home Future Stage (prototype D) */
+/* Home Future Stage
+   Default = stacked (safe on all sizes).
+   Overlay fan only when BOTH width + height have room. */
 .relay-home-stage {
   position: relative;
   display: flex;
@@ -191,15 +193,15 @@ body.theme-dark .text-blue-700 {
   flex: 1;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
+  justify-content: flex-start;
   overflow-x: hidden;
   overflow-y: auto;
+  padding: 0.75rem 0 1.5rem;
   background-color: var(--bg);
   background-image:
     radial-gradient(700px 420px at 50% 10%, var(--stage-beam), transparent 60%),
     radial-gradient(900px 500px at 50% 120%, var(--stage-floor), transparent 55%),
     var(--home-grad);
-  perspective: 1400px;
 }
 
 .relay-home-stage-core {
@@ -207,54 +209,53 @@ body.theme-dark .text-blue-700 {
   z-index: 5;
   isolation: isolate;
   width: min(640px, 92%);
-  padding: 0 1rem 3rem;
-  margin-top: min(28vh, 240px);
+  margin-top: 0.75rem;
+  padding: 0 1rem 2rem;
   text-align: center;
 }
 
 .relay-home-brand {
   font-family: var(--font-display), "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
-  font-size: clamp(2.5rem, 6vw, 3.75rem);
+  font-size: clamp(2rem, 5.5vw, 3.75rem);
   font-weight: 600;
   letter-spacing: -0.03em;
   line-height: 1;
   color: var(--ink);
 }
 
+/* Stacked shelf (default) */
 .relay-stage-shelf {
-  position: absolute;
-  top: 4%;
-  left: 50%;
+  position: relative;
   z-index: 1;
-  width: min(980px, 100%);
-  max-width: 100%;
-  height: min(360px, 42vh);
-  transform: translateX(-50%) rotateX(18deg);
-  transform-style: preserve-3d;
+  width: min(960px, 96%);
+  height: clamp(160px, 28vh, 240px);
+  margin: 0 auto;
+  transform: none;
+  transform-style: flat;
   pointer-events: none;
+  overflow: visible;
 }
 
 .relay-stage-deck {
   position: absolute;
-  inset: auto 8% 8% 8%;
-  height: 42%;
+  inset: auto 8% 6% 8%;
+  height: 40%;
   border-radius: 40% / 18%;
   background: radial-gradient(ellipse at center, var(--stage-beam), transparent 70%);
   filter: blur(8px);
-  opacity: 0.9;
+  opacity: 0.85;
   animation: relay-stage-breathe 5.5s ease-in-out infinite;
 }
 
 .relay-stage-slot {
   position: absolute;
-  width: min(210px, 22vw);
-  height: min(280px, 34vh);
+  width: clamp(96px, 20vw, 168px);
+  height: clamp(128px, 26vh, 210px);
   overflow: hidden;
-  border-radius: 18px;
+  border-radius: 16px;
   border: 1px solid var(--stage-slot-line);
   background: #0d1018;
   box-shadow: var(--stage-slot-shadow);
-  transform-style: preserve-3d;
 }
 
 .relay-stage-slot video {
@@ -278,9 +279,9 @@ body.theme-dark .text-blue-700 {
 
 .relay-stage-cap {
   position: absolute;
-  left: 10px;
-  right: 10px;
-  bottom: 10px;
+  left: 8px;
+  right: 8px;
+  bottom: 8px;
   z-index: 2;
   color: #fff;
   text-align: left;
@@ -289,12 +290,12 @@ body.theme-dark .text-blue-700 {
 
 .relay-stage-tag {
   display: inline-block;
-  margin-bottom: 6px;
-  padding: 4px 8px;
+  margin-bottom: 4px;
+  padding: 3px 7px;
   border-radius: 999px;
   border: 1px solid rgba(255, 255, 255, 0.28);
   background: rgba(0, 0, 0, 0.4);
-  font-size: 10px;
+  font-size: 9px;
   font-weight: 600;
   letter-spacing: 0.04em;
   backdrop-filter: blur(8px);
@@ -302,42 +303,43 @@ body.theme-dark .text-blue-700 {
 
 .relay-stage-cap strong {
   display: block;
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 700;
   line-height: 1.25;
 }
 
 .relay-stage-cap em {
   display: block;
-  margin-top: 3px;
-  font-size: 11px;
+  margin-top: 2px;
+  font-size: 10px;
   font-style: normal;
   opacity: 0.88;
 }
 
+/* Flat fan positions — readable gaps, outer cards stay visible */
 .relay-stage-s1 {
   left: 2%;
   top: 18%;
-  transform: translateZ(40px) rotateY(18deg) rotateZ(-6deg);
-  animation: relay-stage-float-a 8s ease-in-out infinite;
+  z-index: 1;
+  transform: rotate(-5deg);
 }
 .relay-stage-s2 {
   left: 27%;
   top: 4%;
-  transform: translateZ(80px) rotateY(8deg);
-  animation: relay-stage-float-b 9s ease-in-out infinite;
+  z-index: 2;
+  transform: rotate(2deg);
 }
 .relay-stage-s3 {
   right: 27%;
   top: 4%;
-  transform: translateZ(80px) rotateY(-8deg);
-  animation: relay-stage-float-c 8.5s ease-in-out infinite;
+  z-index: 2;
+  transform: rotate(-2deg);
 }
 .relay-stage-s4 {
   right: 2%;
   top: 18%;
-  transform: translateZ(40px) rotateY(-18deg) rotateZ(6deg);
-  animation: relay-stage-float-d 9.5s ease-in-out infinite;
+  z-index: 1;
+  transform: rotate(5deg);
 }
 
 @keyframes relay-stage-breathe {
@@ -364,102 +366,196 @@ body.theme-dark .text-blue-700 {
 @keyframes relay-stage-float-a {
   0%,
   100% {
-    transform: translateZ(40px) rotateY(18deg) rotateZ(-6deg) translateY(0);
+    transform: translateZ(24px) rotateY(10deg) rotateZ(-4deg) translateY(0);
   }
   50% {
-    transform: translateZ(40px) rotateY(18deg) rotateZ(-6deg) translateY(-14px);
+    transform: translateZ(24px) rotateY(10deg) rotateZ(-4deg) translateY(-12px);
   }
 }
 
 @keyframes relay-stage-float-b {
   0%,
   100% {
-    transform: translateZ(80px) rotateY(8deg) translateY(0);
+    transform: translateZ(48px) rotateY(3deg) translateY(0);
   }
   50% {
-    transform: translateZ(80px) rotateY(8deg) translateY(-18px);
+    transform: translateZ(48px) rotateY(3deg) translateY(-16px);
   }
 }
 
 @keyframes relay-stage-float-c {
   0%,
   100% {
-    transform: translateZ(80px) rotateY(-8deg) translateY(0);
+    transform: translateZ(48px) rotateY(-3deg) translateY(0);
   }
   50% {
-    transform: translateZ(80px) rotateY(-8deg) translateY(-16px);
+    transform: translateZ(48px) rotateY(-3deg) translateY(-14px);
   }
 }
 
 @keyframes relay-stage-float-d {
   0%,
   100% {
-    transform: translateZ(40px) rotateY(-18deg) rotateZ(6deg) translateY(0);
+    transform: translateZ(24px) rotateY(-10deg) rotateZ(4deg) translateY(0);
   }
   50% {
-    transform: translateZ(40px) rotateY(-18deg) rotateZ(6deg) translateY(-12px);
+    transform: translateZ(24px) rotateY(-10deg) rotateZ(4deg) translateY(-10px);
   }
 }
 
-@media (max-height: 720px) {
+/* Phone / narrow: tighter shelf, hide long captions */
+@media (max-width: 640px) {
   .relay-home-stage {
-    justify-content: flex-start;
-  }
-  .relay-home-stage-core {
-    margin-top: 12px;
-  }
-  .relay-stage-shelf {
-    height: min(240px, 32vh);
-  }
-}
-
-@media (max-width: 900px) {
-  .relay-home-stage {
-    justify-content: flex-start;
-    overflow: auto;
     padding-top: 0.5rem;
   }
-  .relay-home-stage-core {
-    margin-top: 12px;
-    padding-bottom: 2rem;
-  }
   .relay-stage-shelf {
-    position: relative;
-    top: auto;
-    left: auto;
     width: 100%;
-    height: 240px;
-    margin: 8px auto 0;
-    overflow: hidden;
-    transform: none;
+    height: clamp(140px, 26vh, 190px);
   }
   .relay-stage-slot {
-    width: min(42%, 42vw);
-    height: 170px;
+    width: clamp(88px, 28vw, 130px);
+    height: clamp(118px, 22vh, 168px);
+    border-radius: 14px;
   }
   .relay-stage-s1 {
-    left: 4%;
+    left: 1%;
     top: 20%;
-    animation: none;
-    transform: rotate(-8deg);
   }
   .relay-stage-s2 {
-    left: 28%;
+    left: 24%;
     top: 4%;
-    animation: none;
-    transform: rotate(4deg);
   }
   .relay-stage-s3 {
-    right: 28%;
-    top: 8%;
-    animation: none;
-    transform: rotate(-3deg);
+    right: 24%;
+    top: 6%;
   }
   .relay-stage-s4 {
-    right: 4%;
-    top: 24%;
-    animation: none;
-    transform: rotate(7deg);
+    right: 1%;
+    top: 22%;
+  }
+  .relay-stage-cap em,
+  .relay-stage-cap strong {
+    display: none;
+  }
+  .relay-stage-tag {
+    font-size: 8px;
+    padding: 2px 6px;
+  }
+  .relay-home-brand {
+    font-size: clamp(1.85rem, 8vw, 2.5rem);
+  }
+}
+
+/* Very short (laptop landscape / small window): compact stacked */
+@media (max-height: 640px) {
+  .relay-stage-shelf {
+    height: clamp(120px, 32vh, 160px);
+  }
+  .relay-stage-slot {
+    width: clamp(84px, 16vw, 120px);
+    height: clamp(108px, 28vh, 148px);
+  }
+  .relay-stage-cap em,
+  .relay-stage-cap strong {
+    display: none;
+  }
+  .relay-home-stage-core {
+    margin-top: 0.5rem;
+    padding-bottom: 1rem;
+  }
+}
+
+/* Extreme short: drop showcase so composer stays usable */
+@media (max-height: 520px) {
+  .relay-stage-shelf {
+    display: none;
+  }
+  .relay-home-stage {
+    justify-content: center;
+  }
+  .relay-home-stage-core {
+    margin-top: 0;
+  }
+}
+
+/* Spacious desktop: overlay fan (needs BOTH width + height) */
+@media (min-width: 1024px) and (min-height: 840px) {
+  .relay-home-stage {
+    justify-content: center;
+    padding: 0;
+    perspective: 1400px;
+    overflow-x: visible;
+  }
+  .relay-stage-shelf {
+    position: absolute;
+    top: 3%;
+    left: 50%;
+    width: min(1100px, 94%);
+    height: min(300px, 34vh);
+    margin: 0;
+    transform: translateX(-50%) rotateX(10deg);
+    transform-style: preserve-3d;
+  }
+  .relay-stage-slot {
+    width: min(188px, 16vw);
+    height: min(248px, 27vh);
+    border-radius: 18px;
+    transform-style: preserve-3d;
+  }
+  .relay-stage-cap {
+    left: 10px;
+    right: 10px;
+    bottom: 10px;
+  }
+  .relay-stage-tag {
+    margin-bottom: 6px;
+    padding: 4px 8px;
+    font-size: 10px;
+  }
+  .relay-stage-cap strong {
+    font-size: 13px;
+  }
+  .relay-stage-cap em {
+    display: block;
+    font-size: 11px;
+  }
+  .relay-stage-s1 {
+    left: 1%;
+    top: 16%;
+    transform: translateZ(24px) rotateY(10deg) rotateZ(-4deg);
+    animation: relay-stage-float-a 8s ease-in-out infinite;
+  }
+  .relay-stage-s2 {
+    left: 26%;
+    top: 2%;
+    transform: translateZ(48px) rotateY(3deg);
+    animation: relay-stage-float-b 9s ease-in-out infinite;
+  }
+  .relay-stage-s3 {
+    right: 26%;
+    top: 2%;
+    transform: translateZ(48px) rotateY(-3deg);
+    animation: relay-stage-float-c 8.5s ease-in-out infinite;
+  }
+  .relay-stage-s4 {
+    right: 1%;
+    top: 16%;
+    transform: translateZ(24px) rotateY(-10deg) rotateZ(4deg);
+    animation: relay-stage-float-d 9.5s ease-in-out infinite;
+  }
+  .relay-home-stage-core {
+    margin-top: min(36vh, 320px);
+    padding-bottom: 3rem;
+  }
+}
+
+/* Extra-tall desktop: more breathing room under shelf */
+@media (min-width: 1024px) and (min-height: 1000px) {
+  .relay-stage-shelf {
+    height: min(320px, 32vh);
+  }
+  .relay-home-stage-core {
+    margin-top: min(38vh, 360px);
   }
 }
 

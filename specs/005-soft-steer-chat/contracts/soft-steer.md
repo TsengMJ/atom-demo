@@ -64,3 +64,15 @@ Session 死亡 → 既有 rotate＋bootstrap（讀 `.relay/chat-history.md`）�
 ## 權限
 
 `assertOwnerWrite`；只讀 share → 既有 403／拒絕寫入。
+
+HTTP 檔案 API（`listFiles`／`readFileSafe`／訪客 `writeFileSafe`）MUST 拒絕 `.relay/**`（403 `forbidden`），避免 session id／絕對路徑外洩。
+
+## 限制與冪等
+
+| 規則 | 值 |
+|------|-----|
+| 單則訊息上限 | 4000 字（超長 → 400 `validation_error`） |
+| Pending 佇列上限 | 8 則（滿 → 400 `validation_error`） |
+| Idempotency | `Idempotency-Key`／`idempotencyKey` 於 steer enqueue 去重，回傳既有 `messageId`＋`replay: true` |
+
+入隊成功時時間軸可插白話提示「已收下，將在目前步驟後接續。」

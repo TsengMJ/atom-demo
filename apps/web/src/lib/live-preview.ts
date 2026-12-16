@@ -134,7 +134,7 @@ export function startLivePreviewBuilder(opts: StartOpts): LivePreviewHandle {
 
     building = true;
     try {
-      opts.onLog?.("live preview：偵測到前端變更，開始建置…");
+      opts.onLog?.("偵測到變更，正在更新預覽…");
       const result = await buildFrontendApp(opts.workspacePath, {
         skipInstall: installed,
         skipBackend: true,

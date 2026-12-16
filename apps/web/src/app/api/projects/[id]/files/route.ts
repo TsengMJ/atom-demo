@@ -30,9 +30,11 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
     }
     return NextResponse.json({ entries: listFiles(id, rel) });
   } catch (e) {
+    const err = e as Error & { code?: string };
+    const status = err.code === "forbidden" ? 403 : err.message === "not_found" ? 404 : 400;
     return NextResponse.json(
-      { error: { code: "error", message: e instanceof Error ? e.message : String(e) } },
-      { status: 400 }
+      { error: { code: err.code || "error", message: err.message || String(e) } },
+      { status }
     );
   }
 }
@@ -50,9 +52,11 @@ export async function PUT(req: Request, ctx: { params: Promise<{ id: string }> }
     const result = writeFileSafe(id, String(body.path), String(body.content ?? ""));
     return NextResponse.json(result);
   } catch (e) {
+    const err = e as Error & { code?: string };
+    const status = err.code === "forbidden" ? 403 : 400;
     return NextResponse.json(
-      { error: { code: "error", message: e instanceof Error ? e.message : String(e) } },
-      { status: 400 }
+      { error: { code: err.code || "error", message: err.message || String(e) } },
+      { status }
     );
   }
 }

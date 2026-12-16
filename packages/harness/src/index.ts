@@ -39,6 +39,17 @@ export {
 export type { IdeaKind } from "./clarify";
 export { viteReactScaffold } from "./vite-react-scaffold";
 export { nodeBackendScaffold } from "./node-backend-scaffold";
+export { richProductScaffold } from "./rich-scaffold";
+export {
+  QUALITY_AB_VARIANTS,
+  parseQualityAbVariant,
+  thickBuildLines,
+  thickClarifyExtraQuestion,
+  qualityAbPromptBlock,
+  scoreWorkspaceQuality,
+  QUALITY_GATE_PASS_TOTAL,
+} from "./quality-ab";
+export type { QualityAbVariant, QualityScoreBreakdown } from "./quality-ab";
 export {
   DEFAULT_FRONTEND,
   DEFAULT_BACKEND,
@@ -51,11 +62,13 @@ export type { DetectedStack } from "./stack";
 import { buildScopeFromConversation } from "./clarify";
 import { viteReactScaffold } from "./vite-react-scaffold";
 import { nodeBackendScaffold } from "./node-backend-scaffold";
+import { richProductScaffold } from "./rich-scaffold";
 import { resolveProductStack } from "./stack";
+import type { QualityAbVariant } from "./quality-ab";
 
 /** Fallback scope seed from idea alone (no clarify turns yet). */
-export function buildScopeFromIdea(idea: string): ScopeSummary {
-  return buildScopeFromConversation(idea, []);
+export function buildScopeFromIdea(idea: string, abVariant: QualityAbVariant = "control"): ScopeSummary {
+  return buildScopeFromConversation(idea, [], abVariant);
 }
 
 export function mikeDecomposeMessage(scope: ScopeSummary): {
@@ -78,16 +91,24 @@ export function mockImplementWorkspace(params: {
   workspacePath: string;
   idea: string;
   projectId: string;
+  abVariant?: QualityAbVariant;
 }): { files: Record<string, string>; assetNote: string } {
   const stack = resolveProductStack(params.idea);
+  const scaffold =
+    params.abVariant === "scaffold"
+      ? richProductScaffold({
+          idea: params.idea,
+          projectId: params.projectId,
+        })
+      : viteReactScaffold({
+          idea: params.idea,
+          projectId: params.projectId,
+        });
   const files: Record<string, string> = {
-    ...viteReactScaffold({
-      idea: params.idea,
-      projectId: params.projectId,
-    }),
+    ...scaffold,
   };
 
-  if (stack.backend !== "none") {
+  if (params.abVariant !== "scaffold" && stack.backend !== "none") {
     if (stack.backend === "Node.js" || !stack.userConstrained) {
       Object.assign(
         files,
@@ -115,8 +136,9 @@ Detected for this idea: frontend=${stack.frontend}, backend=${stack.backend}.
 - Persist via the Node API (\`backend/\`) — not only Relay preview-data or localStorage.
 - \`cd frontend && npm install && npm run build\` must succeed.
 - \`cd backend && npm install && npm start\` must succeed.
-- First write root \`preview.html\` as an interactive HTML prototype (interim Preview).
-- Then ship Vite \`frontend/dist/\` as the real product — do not stop at the HTML prototype.
+- Before \`preview.html\`: research 2–4 mainstream similar products; write \`.relay/presentation-research.md\`.
+- Then write root \`preview.html\` applying those presentation decisions (credible, media-backed; interim Preview).
+- Then ship Vite \`frontend/dist/\` with the same quality — do not stop at a sparse HTML shell.
 `;
 
   return { files, assetNote: "Call relay-asset-gen for icon.png" };

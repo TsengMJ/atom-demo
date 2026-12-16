@@ -16,8 +16,13 @@ import {
   parseIntentAgentJson,
   stackPolicyForPrompt,
   resolveProductStack,
+  parseQualityAbVariant,
+  qualityAbPromptBlock,
+  scoreWorkspaceQuality,
+  richProductScaffold,
   type IdeaIntentResult,
   type ScopeSummary,
+  type QualityAbVariant,
 } from "@relay/harness";
 import {
   runWithRetry,
@@ -39,7 +44,7 @@ import {
   materializeMediaPlan,
   mediaPlanPromptBlock,
 } from "./media-plan";
-import { stopProjectBackend } from "./project-backend";
+import { ensureProjectBackend, stopProjectBackend } from "./project-backend";
 import {
   assertFenceOn,
   assertFenceOrReject,
@@ -70,12 +75,14 @@ import {
   discardSteerForRun,
   endCursorTurn,
   enqueueSteer,
+  findSteerByIdempotency,
   getActiveCursorTurn,
   hasActiveCursorTurn,
   listPendingSteer,
   markSteerItemsDone,
   registerDrainAbort,
   requeueDrainingSteer,
+  STEER_MAX_MESSAGE_CHARS,
 } from "./soft-steer";
 
 function bindCursorSessionEvents(projectId: string, onEvent: (e: RunnerEvent) => void) {
@@ -118,7 +125,22 @@ async function runProjectCursorAttempt(
   return result;
 }
 
-function enqueueFollowUpMessage(projectId: string, trimmed: string) {
+function enqueueFollowUpMessage(projectId: string, trimmed: string, idempotencyKey?: string) {
+  const key = idempotencyKey?.trim();
+  if (key) {
+    const existing = findSteerByIdempotency(projectId, key);
+    if (existing) {
+      return {
+        messageId: existing.message_id,
+        intent: "steer" as const,
+        steered: true as const,
+        queued: true as const,
+        replay: true as const,
+        runId: existing.bound_run_id,
+      };
+    }
+  }
+
   const turn = getActiveCursorTurn(projectId);
   const runId =
     turn?.runId ||
@@ -153,6 +175,12 @@ function enqueueFollowUpMessage(projectId: string, trimmed: string) {
     text: trimmed,
     boundRunId: runId,
     boundTurnKind: turn?.kind || null,
+    idempotencyKey: key || null,
+  });
+  insertMessage(projectId, "mike", "已收下，將在目前步驟後接續。", {
+    type: "steer",
+    status: "queued",
+    hint: true,
   });
   writeRelayAgentContext(projectId);
   return {
@@ -376,7 +404,11 @@ function hasSuccessfulPreview(projectId: string): boolean {
   }
 }
 
-export function createProject(title = "", visitorId?: string | null): ProjectRow {
+export function createProject(
+  title = "",
+  visitorId?: string | null,
+  abVariant?: string | null
+): ProjectRow {
   return withDb((db) => {
     const id = ulid();
     const ts = now();
@@ -392,12 +424,81 @@ export function createProject(title = "", visitorId?: string | null): ProjectRow
       share_token: ulid().toLowerCase(),
       workspace_path,
       owner_visitor_id: visitorId || null,
+      ab_variant: parseQualityAbVariant(abVariant),
       created_at: ts,
       updated_at: ts,
     };
     db.projects.push(row);
     return row;
   });
+}
+
+function projectAbVariant(project: Project | undefined | null): QualityAbVariant {
+  return parseQualityAbVariant(project?.ab_variant);
+}
+
+function readWorkspaceText(workspacePath: string, rel: string): string {
+  const full = path.join(workspacePath, rel);
+  try {
+    if (!fs.existsSync(full) || !fs.statSync(full).isFile()) return "";
+    return fs.readFileSync(full, "utf8");
+  } catch {
+    return "";
+  }
+}
+
+function collectSrcBlob(dir: string, maxFiles = 40): string {
+  if (!fs.existsSync(dir)) return "";
+  const out: string[] = [];
+  const walk = (d: string) => {
+    if (out.length >= maxFiles) return;
+    for (const name of fs.readdirSync(d)) {
+      if (out.length >= maxFiles) return;
+      const full = path.join(d, name);
+      const st = fs.statSync(full);
+      if (st.isDirectory()) {
+        if (name === "node_modules" || name === "dist") continue;
+        walk(full);
+      } else if (/\.(tsx?|jsx?|css|mjs|cjs)$/i.test(name)) {
+        out.push(fs.readFileSync(full, "utf8").slice(0, 12_000));
+      }
+    }
+  };
+  walk(dir);
+  return out.join("\n");
+}
+
+function scoreProjectWorkspace(workspacePath: string) {
+  const assetsDir = path.join(workspacePath, "assets");
+  const assetFilenames = fs.existsSync(assetsDir)
+    ? fs.readdirSync(assetsDir).filter((n) => fs.statSync(path.join(assetsDir, n)).isFile())
+    : [];
+  return scoreWorkspaceQuality({
+    researchMd: readWorkspaceText(workspacePath, ".relay/presentation-research.md"),
+    previewHtml: readWorkspaceText(workspacePath, "preview.html"),
+    appTsx: readWorkspaceText(workspacePath, "frontend/src/App.tsx"),
+    stylesCss: readWorkspaceText(workspacePath, "frontend/src/styles.css"),
+    assetFilenames,
+    frontendSrcBlob: collectSrcBlob(path.join(workspacePath, "frontend", "src")),
+    backendSrcBlob: collectSrcBlob(path.join(workspacePath, "backend", "src")),
+    hasFrontendDist: hasFrontendDist(workspacePath),
+  });
+}
+
+function seedRichScaffoldIfNeeded(project: Project) {
+  if (projectAbVariant(project) !== "scaffold") return false;
+  if (hasWorkspaceProduct(project.workspace_path)) return false;
+  const files = richProductScaffold({
+    idea: ideaBaseFromProject(project) || project.title,
+    projectId: project.id,
+    title: project.title,
+  });
+  for (const [rel, content] of Object.entries(files)) {
+    const full = assertInsideWorkspace(project.workspace_path, path.join(project.workspace_path, rel));
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, content);
+  }
+  return true;
 }
 
 export function listMessages(projectId: string): ChatMessage[] {
@@ -746,6 +847,12 @@ export function postMessage(projectId: string, text: string, idempotencyKey?: st
   if (!project) throw Object.assign(new Error("not_found"), { code: "not_found" });
   const trimmed = text.trim();
   if (trimmed.length < 2) throw Object.assign(new Error("Message too short"), { code: "validation_error" });
+  if (trimmed.length > STEER_MAX_MESSAGE_CHARS) {
+    throw Object.assign(
+      new Error(`訊息過長（最多 ${STEER_MAX_MESSAGE_CHARS} 字），請精簡後再送。`),
+      { code: "validation_error" }
+    );
+  }
 
   const midTurn =
     hasActiveCursorTurn(projectId) || ["queued", "running"].includes(project.status);
@@ -755,7 +862,7 @@ export function postMessage(projectId: string, text: string, idempotencyKey?: st
   }
   // Soft-steer chat follow-ups while a Cursor turn / build is in progress
   if (midTurn && !isScopeConfirmPhrase(trimmed)) {
-    const steered = enqueueFollowUpMessage(projectId, trimmed);
+    const steered = enqueueFollowUpMessage(projectId, trimmed, idempotencyKey);
     // Recovery: persisted queue + zombie running status with no live turn → try drain
     if (!hasActiveCursorTurn(projectId)) {
       void drainSteerIfNeeded(projectId);
@@ -1271,7 +1378,7 @@ function beginIdeaRun(
   });
 
   if (claimed.kind === "replay") {
-    const scope = buildScopeFromIdea(ideaText);
+    const scope = buildScopeFromIdea(ideaText, projectAbVariant(getProject(projectId)));
     return {
       messageId: userMessageId,
       intent: "idea" as const,
@@ -1290,7 +1397,11 @@ function writeScopeFile(project: Project, scope: ScopeSummary) {
   const stack = resolveProductStack(ideaBaseFromProject(project), collectClarifications(project.id));
   fs.writeFileSync(
     path.join(project.workspace_path, "scope.md"),
-    `# Scope\n\n## Stack\n- Frontend: ${stack.frontend}${stack.userConstrained ? "" : " (default)"}\n- Backend: ${stack.backend}${stack.userConstrained ? "" : " (default React + Node.js when unspecified)"}\n\n## Build\n${scope.build.map((b) => `- ${b}`).join("\n")}\n\n## Skip\n${scope.skip.map((b) => `- ${b}`).join("\n")}\n\n## Idea\n${project.idea || scope.title}\n`
+    `# Scope\n\n## Delivery\n${
+      stack.userConstrained
+        ? `- 介面：${stack.frontend}\n- 資料：${stack.backend}`
+        : `- 可互動的完整產品介面\n- 關鍵資料可留存並重新整理後仍在`
+    }\n\n## Build\n${scope.build.map((b) => `- ${b}`).join("\n")}\n\n## Skip\n${scope.skip.map((b) => `- ${b}`).join("\n")}\n\n## Idea\n${project.idea || scope.title}\n`
   );
 }
 
@@ -1330,14 +1441,18 @@ function collectClarifications(projectId: string): string[] {
 
 function writeScopeFromChat(projectId: string): ScopeSummary {
   const project = getProject(projectId)!;
-  const scope = buildScopeFromConversation(ideaBaseFromProject(project), collectClarifications(projectId));
+  const scope = buildScopeFromConversation(
+    ideaBaseFromProject(project),
+    collectClarifications(projectId),
+    projectAbVariant(project)
+  );
   writeScopeFile(project, scope);
   return scope;
 }
 
 function finishDecompose(projectId: string, runId: string, idea: string) {
   const project = getProject(projectId)!;
-  const draft = buildScopeFromIdea(idea);
+  const draft = buildScopeFromIdea(idea, projectAbVariant(project));
   writeScopeFile(project, draft);
 
   // Live bubble — Cursor stream fills steps; avoid internal jargon in the initial frame
@@ -1361,24 +1476,28 @@ function finishDecompose(projectId: string, runId: string, idea: string) {
   return { runId, awaitingConfirm: true, clarifying: true };
 }
 
-function clarifyAgentPrompt(idea: string, resumeHint?: string): string {
+function clarifyAgentPrompt(idea: string, resumeHint?: string, abVariant: QualityAbVariant = "control"): string {
+  const depth =
+    abVariant === "scope"
+      ? `\nSCOPE A/B (scope): draftBuild must list a shippable multi-section product surface (brand hero, nav/anchors, ≥3 content blocks, media, primary conversion + states, persistence) — not 3-4 thin MVP bullets.\n`
+      : "";
   return `You are Mike (team lead) on Relay. The user idea is:
 """
 ${idea}
 """
 This may come from free typing OR a starter chip — treat both the same.
 ${resumeHint || ""}
-
+${depth}
 ${stackPolicyForPrompt(idea)}
 
 Write UTF-8 file clarify.json in this workspace with ONE JSON object:
 {
-  "message": "Traditional Chinese. Natural teammate voice. Restate understanding briefly, ask 2-3 specific clarifying questions. Invite 確認開始建置 when ready. Do NOT use fixed templates like「收到，已記進這次範圍」or quote-block echo of the user. No Build/Skip dump. No modal.",
+  "message": "Traditional Chinese. Natural teammate voice. Restate understanding briefly, ask 2-3 specific clarifying questions about the PRODUCT (flow, content, data kept). Invite 確認開始建置 when ready. Do NOT pitch or list programming languages/frameworks. Do NOT use fixed templates like「收到，已記進這次範圍」or quote-block echo of the user. No Build/Skip dump. No modal.",
   "questions": ["…","…"],
-  "draftBuild": ["… include React UI + Node API persistence unless user said frontend-only …"],
+  "draftBuild": ["… product outcomes e.g. 可預覽介面、核心流程、資料留存 — not framework names …"],
   "draftSkip": ["… MVP cuts like payments/auth — NOT 'no backend' unless user asked …"]
 }
-Do not implement the app yet. Be specific to THIS idea's nouns (hero, CTA, cart, game rules, etc.). Goal: a real shippable product, not a demo shell.`;
+Do not implement the app yet. Be specific to THIS idea's nouns (hero, CTA, cart, game rules, etc.). Goal: a real shippable product experience, not a demo shell.`;
 }
 
 function clarifyFollowUpPrompt(idea: string, userNote: string, priorMike?: string): string {
@@ -1399,7 +1518,7 @@ ${stackPolicyForPrompt(idea, [userNote])}
 
 Write UTF-8 file clarify-reply.json with ONE JSON object:
 {
-  "message": "Traditional Chinese. Natural reply as Mike. Absorb their note, update your understanding, ask only what still matters OR invite 確認開始建置. Forbidden: fixed templates such as「收到，已記進這次範圍：」+ blockquote +「還要補細節嗎」. Forbidden: dumping Build/Skip lists. Sound like a real teammate, not a form ACK."
+  "message": "Traditional Chinese. Natural reply as Mike. Absorb their note, update your understanding, ask only what still matters OR invite 確認開始建置. Forbidden: pitching languages/frameworks (React/Node/…). Forbidden: fixed templates such as「收到，已記進這次範圍：」+ blockquote +「還要補細節嗎」. Forbidden: dumping Build/Skip lists. Sound like a real teammate, not a form ACK."
 }
 
 Do not implement the app yet.`;
@@ -1618,7 +1737,8 @@ async function runClarifyPass(projectId: string, runId: string, idea: string, pr
           idea,
           hasWorkspaceProduct(project.workspace_path)
             ? `\nIMPORTANT: frontend/ + backend/ already exist with real product code. Do NOT restart as if blank — acknowledge existing work, only ask what's still unclear for continuing.\n`
-            : undefined
+            : undefined,
+          projectAbVariant(project)
         ),
         attemptNo: 1,
         heartbeatTimeoutMs: Math.min(config.heartbeatTimeoutMs, 90_000),
@@ -1671,10 +1791,12 @@ async function runClarifyPass(projectId: string, runId: string, idea: string, pr
   if (!still || still.status !== "awaiting_confirm") return;
 
   if (draftBuild || draftSkip) {
+    const ab = projectAbVariant(still);
+    const fallback = buildScopeFromIdea(idea, ab);
     const scope: ScopeSummary = {
       title: idea.slice(0, 40),
-      build: draftBuild || buildScopeFromIdea(idea).build,
-      skip: draftSkip || buildScopeFromIdea(idea).skip,
+      build: draftBuild || fallback.build,
+      skip: draftSkip || fallback.skip,
     };
     writeScopeFile(still, scope);
   }
@@ -1736,7 +1858,12 @@ function startDecomposeRun(
   });
 
   if (claimed.kind === "replay") {
-    return { runId: claimed.runId, awaitingConfirm: true, scope: buildScopeFromIdea(idea), replay: true };
+    return {
+      runId: claimed.runId,
+      awaitingConfirm: true,
+      scope: buildScopeFromIdea(idea, projectAbVariant(getProject(projectId))),
+      replay: true,
+    };
   }
   return finishDecompose(projectId, claimed.runId, idea);
 }
@@ -1862,7 +1989,11 @@ async function implementWithCursor(
   };
 
   const readiness = getAssetPipelineReadiness();
-  insertMessage(projectId, "alex", "開始實現。我會寫入程式。", { assetPipeline: readiness }, runId);
+  const abVariant = projectAbVariant(project);
+  if (seedRichScaffoldIfNeeded(project)) {
+    // Refresh project handle after scaffold seed
+  }
+  insertMessage(projectId, "alex", "開始實現。我會把可預覽、可操作的產品做出來。", { assetPipeline: readiness }, runId);
 
   const steps: { text: string }[] = [];
   let progressMsgId: string | null = null;
@@ -1936,6 +2067,7 @@ async function implementWithCursor(
       workspacePath: project.workspace_path,
       idea: project.idea,
       projectId,
+      abVariant,
     });
     const entries = Object.entries(files);
     const frontendEntries = entries.filter(([rel]) => rel.startsWith("frontend/"));
@@ -2108,7 +2240,7 @@ async function implementWithCursor(
   };
 
   // Seed media from free web stock (or SVG/code fallback). No Higgsfield / HF image APIs.
-  pushStep("準備視覺素材（網路／程式）…");
+  pushStep("準備視覺素材…");
   flushProgress(true);
   const seededMedia = await materializeMediaPlan(project.workspace_path, project.idea, {
     onLog: (line) => pushStep(line.slice(0, 240)),
@@ -2127,6 +2259,7 @@ async function implementWithCursor(
   if (seededMedia.files.length) pushStep(`視覺素材 ${seededMedia.files.length} 件就緒`);
 
   const resuming = hasWorkspaceProduct(project.workspace_path);
+  const abPrompt = qualityAbPromptBlock(abVariant);
   const taskPrompt = [
     resuming
       ? `RESUME (do not start over): workspace already has real frontend/ + backend/ for: ${project.idea}`
@@ -2134,18 +2267,26 @@ async function implementWithCursor(
     resuming
       ? `Keep existing files. Finish missing flows, fix build errors, wire API. Do NOT wipe or re-scaffold from zero.`
       : stackPolicyForPrompt(ideaBaseFromProject(project), collectClarifications(projectId)),
+    abPrompt,
+    `USER-FACING NOTES (chat/progress): describe outcomes (可預覽、流程、資料留存). Never boast about languages/frameworks unless the user asked.`,
     `Required deliverables (in this order, same session):`,
-    `0) FIRST — write root preview.html immediately: a self-contained interactive HTML prototype matching THIS idea (inline CSS/JS OK; may use assets/). Relay Preview shows this until frontend/dist exists. This is interim only — not the final product.`,
-    `1) Then frontend/ — Vite + React + TypeScript product UI matching the idea end-to-end (forms, lists, game loop, checkout, etc.).`,
-    `2) backend/ — Node.js + Express API with real persistence (file/SQLite ok for MVP). UI must call this API for create/read of core data — not localStorage-only.`,
-    `3) cd frontend && npm install && npm run build must succeed (Relay Preview prefers frontend/dist over preview.html).`,
-    `4) cd backend && npm install && npm start must succeed. Listen on process.env.PORT (Relay allocates a per-project port and proxies /api/projects/:id/backend). Do NOT hardcode 8787.`,
-    `5) Keep scope.md in sync.`,
-    `6) Domain logic must match THIS idea — replace scaffold stubs with real flows.`,
-    `7) Frontend API base: if window path is /api/projects/:id/app/*, use /api/projects/:id/backend (Relay HTTPS proxy). Do NOT hardcode http://127.0.0.1:8787 in production builds — mixed content blanks Preview.`,
+    `0) RESEARCH FIRST (before any preview.html) — study 2–4 mainstream / category-leading products similar to THIS idea (real sites or well-known product UIs). Write findings to .relay/presentation-research.md with: references (name + URL if known), layout patterns (hero, nav, sections, forms, proof), visual density / typography / motion cues, and 3–6 concrete presentation decisions you will copy or adapt. Do NOT invent a bare form-on-white or generic card grid without this step.`,
+    `1) Then write root preview.html — a self-contained interactive HTML prototype that IMPLEMENTS those research decisions (inline CSS/JS OK; must use assets/ from the media plan). Quality bar: first viewport should feel like a credible product landing/app surface (brand presence, real imagery/video if provided, clear hierarchy, intentional motion 2–3 places). Avoid toy/demo sparseness. Relay Preview shows this until frontend/dist exists; interim only, not the final product.`,
+    `2) Then frontend/ — Vite + React + TypeScript product UI matching the idea end-to-end AND carrying forward the same presentation quality from research + preview.html (forms, lists, game loop, checkout, etc.).`,
+    `3) backend/ — Node.js + Express API with real persistence (file/SQLite ok for MVP). UI must call this API for create/read of core data — not localStorage-only.`,
+    `4) cd frontend && npm install && npm run build must succeed (Relay Preview prefers frontend/dist over preview.html).`,
+    `5) cd backend && npm install && npm start must succeed. Listen on process.env.PORT (Relay allocates a per-project port and proxies /api/projects/:id/backend). Do NOT hardcode 8787.`,
+    `6) Keep scope.md in sync.`,
+    `7) Domain logic must match THIS idea — replace scaffold stubs with real flows.`,
+    `8) Frontend API base: if window path is /api/projects/:id/app/*, fetch /api/projects/:id/backend/... (Relay HTTPS proxy). Attach header x-relay-share from window.__RELAY_SHARE__ when present. Do NOT hardcode http://127.0.0.1:8787 in production builds — mixed content blanks Preview.`,
     mediaPlanPromptBlock(seededMedia.plan, seededMedia.files),
     `Session: this project is bound to one Cursor chat — continue that thread when possible. Context files: .relay/chat-history.md and .relay/context.md.`,
-  ].join("\n");
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  const implementHardTimeoutMs =
+    abVariant === "process" ? Math.max(config.hardTimeoutMs, 1_500_000) : config.hardTimeoutMs;
 
   let chatIdForRun: string | null = null;
   try {
@@ -2167,7 +2308,7 @@ async function implementWithCursor(
         prompt: taskPrompt,
         chatId: chatIdForRun,
         heartbeatTimeoutMs: config.heartbeatTimeoutMs,
-        hardTimeoutMs: config.hardTimeoutMs,
+        hardTimeoutMs: implementHardTimeoutMs,
       },
       onEvent,
       {
@@ -2238,7 +2379,7 @@ async function implementWithCursor(
         }
       }
       // Build Vite React app; Preview serves frontend/dist
-      pushStep("建置 Vite React（npm install + build）");
+      pushStep("建置可預覽產品…");
       flushProgress(true);
       const built = await buildFrontendApp(proj.workspace_path, {
         onLog: (line) => pushStep(line.slice(0, 240)),
@@ -2252,15 +2393,103 @@ async function implementWithCursor(
           projectId,
           "system",
           wroteFallback
-            ? `Vite build 失敗（${built.message}），已寫入後備 HTML 預覽殼。請檢查 frontend/ 後重試。`
-            : `Vite build 失敗（${built.message}），仍以既有 preview.html 原型展示。請檢查 frontend/ 後重試。`,
+            ? `產品建置未完成（${built.message}），已改用可預覽原型。可稍後重試。`
+            : `產品建置未完成（${built.message}），仍顯示既有預覽原型。可稍後重試。`,
           { type: "build", status: "failed", logTail: built.log.slice(-2000) },
           runId
         );
       } else {
         setPreviewData(projectId, buildPreviewSeed(proj));
-        pushStep("frontend/dist 就緒");
+        pushStep("正式預覽就緒");
       }
+      // Reload Express so Preview hits routes Cursor just wrote (avoid stale /health-only process).
+      try {
+        pushStep("啟動／更新資料服務…");
+        flushProgress(true);
+        await ensureProjectBackend(projectId, { forceRestart: true });
+        pushStep("資料服務就緒");
+      } catch (e) {
+        pushStep(`資料服務未就緒：${e instanceof Error ? e.message : String(e)}`);
+      }
+
+      // A/B gate: score quality; one remediation pass if below bar
+      let builtFinal = built;
+      let qualityScore = scoreProjectWorkspace(proj.workspace_path);
+      try {
+        const relayDir = path.join(proj.workspace_path, ".relay");
+        fs.mkdirSync(relayDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(relayDir, "quality-score.json"),
+          JSON.stringify({ abVariant, ...qualityScore, at: now() }, null, 2)
+        );
+      } catch {
+        /* ignore */
+      }
+      if (abVariant === "gate" && !qualityScore.passGate && !config.mockCursor && !ac.signal.aborted) {
+        pushStep(
+          `品質閘門未過（${qualityScore.total}/20）— 補強呈現與區塊…`
+        );
+        flushProgress(true);
+        const gaps: string[] = [];
+        if (qualityScore.research < 2) gaps.push("write/expand .relay/presentation-research.md with references + decisions");
+        if (qualityScore.structure < 3) {
+          gaps.push("add nav/hero/≥3 sections/footer + empty/success/error states");
+        }
+        if (qualityScore.media < 2) gaps.push("wire assets/* into the UI (hero + supporting stills/video)");
+        if (qualityScore.polish < 1) gaps.push("raise visual polish (fonts, motion, non-toy layout)");
+        const remPrompt = [
+          `QUALITY GATE REMEDIATION for: ${project.idea}`,
+          `Current score ${qualityScore.total}/20 (need pass). Fix ONLY these gaps:`,
+          ...gaps.map((g, i) => `${i + 1}. ${g}`),
+          `Keep existing product flows. Do not delete working API wiring.`,
+          qualityAbPromptBlock("gate"),
+        ].join("\n");
+        await runWithRetry(
+          {
+            runId: `${runId}:gate`,
+            projectId,
+            workspacePath: proj.workspace_path,
+            prompt: remPrompt,
+            chatId: chatIdForRun,
+            heartbeatTimeoutMs: config.heartbeatTimeoutMs,
+            hardTimeoutMs: Math.min(implementHardTimeoutMs, 600_000),
+          },
+          onEvent,
+          {
+            maxAttempts: 1,
+            backoffMs: [400],
+            signal: ac.signal,
+            executeAttempt: (input, ev, signal) => runProjectCursorAttempt(projectId, input, ev, signal),
+          }
+        );
+        builtFinal = await buildFrontendApp(proj.workspace_path, {
+          onLog: (line) => pushStep(line.slice(0, 240)),
+        });
+        if (builtFinal.ok) {
+          setPreviewData(projectId, buildPreviewSeed(getProject(projectId)!));
+          pushStep("補強後預覽就緒");
+        }
+        try {
+          await ensureProjectBackend(projectId, { forceRestart: true });
+        } catch {
+          /* ignore */
+        }
+        qualityScore = scoreProjectWorkspace(proj.workspace_path);
+        try {
+          fs.writeFileSync(
+            path.join(proj.workspace_path, ".relay", "quality-score.json"),
+            JSON.stringify({ abVariant, ...qualityScore, remediated: true, at: now() }, null, 2)
+          );
+        } catch {
+          /* ignore */
+        }
+        pushStep(
+          qualityScore.passGate
+            ? `品質閘門通過（${qualityScore.total}/20）`
+            : `品質仍偏低（${qualityScore.total}/20），先交付現況`
+        );
+      }
+
       if (!fenceOk()) {
         if (workItemId != null && fence != null) assertFenceOrReject(workItemId, fence);
         return;
@@ -2288,9 +2517,9 @@ async function implementWithCursor(
         const finalSteps = (steps.length ? steps : [{ text: "已完成實作並更新 Preview。" }]).map((s) => ({
           text: s.text,
         }));
-        const doneBody = built.ok
-          ? "實現完成。右側 Preview 為 Vite+React 建置產物；Code／Assets 可檢視。"
-          : "實現完成（建置有問題，Preview 為後備殼）。請檢查 frontend/。";
+        const doneBody = builtFinal.ok
+          ? "實現完成。右側 Preview 可操作；Code／Assets 也可檢視。"
+          : "實現完成，但正式建置尚有問題，Preview 先用原型。可稍後重試。";
         if (progressMsgId) {
           updateMessage(progressMsgId, {
             body: doneBody,
@@ -2597,7 +2826,7 @@ main{padding:20px;display:grid;gap:12px}
 <main>
   <div class="card">
     <h2>HTML prototype</h2>
-    <p>這是依構想先寫的可預覽原型。正式 Vite + React 產品建置完成後，Preview 會自動切換。</p>
+    <p>這是依構想先寫的可預覽原型。完整產品建置完成後，Preview 會自動切換。</p>
     <button type="button" class="btn" id="ping">試一下互動</button>
     <p class="note" id="out"></p>
   </div>
@@ -2908,21 +3137,37 @@ function sleep(ms: number, signal?: AbortSignal) {
   });
 }
 
+/** Block HTTP file browse/read of Relay agent meta (session ids, absolute paths). */
+function assertGuestReadableWorkspacePath(rel: string) {
+  const n = rel.replace(/\\/g, "/").replace(/^\/+/, "");
+  if (n === ".relay" || n.startsWith(".relay/")) {
+    throw Object.assign(new Error("Forbidden path"), { code: "forbidden" });
+  }
+}
+
 export function listFiles(projectId: string, rel = "") {
   const project = getProject(projectId);
   if (!project) throw new Error("not_found");
+  assertGuestReadableWorkspacePath(rel);
   const target = assertInsideWorkspace(project.workspace_path, path.join(project.workspace_path, rel));
   if (!fs.existsSync(target)) return [];
   const st = fs.statSync(target);
   if (st.isFile()) return [{ name: path.basename(target), path: rel, type: "file" }];
-  return fs.readdirSync(target).map((name) => {
-    const p = path.join(target, name);
-    return {
-      name,
-      path: path.join(rel, name).replace(/\\/g, "/"),
-      type: fs.statSync(p).isDirectory() ? "dir" : "file",
-    };
-  });
+  return fs
+    .readdirSync(target)
+    .filter((name) => {
+      // Hide .relay at workspace root even when listing ""
+      if (!rel && name === ".relay") return false;
+      return true;
+    })
+    .map((name) => {
+      const p = path.join(target, name);
+      return {
+        name,
+        path: path.join(rel, name).replace(/\\/g, "/"),
+        type: fs.statSync(p).isDirectory() ? "dir" : "file",
+      };
+    });
 }
 
 const CODE_SKIP_DIRS = new Set([
@@ -3012,6 +3257,7 @@ export function preferredCodeFile(projectId: string): string {
 export function readFileSafe(projectId: string, rel: string) {
   const project = getProject(projectId);
   if (!project) throw new Error("not_found");
+  assertGuestReadableWorkspacePath(rel);
   const target = assertInsideWorkspace(project.workspace_path, path.join(project.workspace_path, rel));
   return fs.readFileSync(target, "utf8");
 }
@@ -3020,6 +3266,7 @@ export function writeFileSafe(projectId: string, rel: string, content: string) {
   const project = getProject(projectId);
   if (!project) throw new Error("not_found");
   const normalized = rel.replace(/\\/g, "/").replace(/^\/+/, "");
+  assertGuestReadableWorkspacePath(normalized);
   const target = assertInsideWorkspace(project.workspace_path, path.join(project.workspace_path, normalized));
   fs.mkdirSync(path.dirname(target), { recursive: true });
   fs.writeFileSync(target, content);

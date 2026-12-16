@@ -1,4 +1,5 @@
 import { defaultStackScopeLines, resolveProductStack } from "./stack";
+import { thickBuildLines, thickClarifyExtraQuestion, type QualityAbVariant } from "./quality-ab";
 
 export type IdeaKind = "ecommerce" | "landing" | "portfolio" | "booking" | "game" | "generic";
 
@@ -44,20 +45,24 @@ export function isScopeConfirmPhrase(text: string): boolean {
 }
 
 /** Personalized clarifying questions — not a fixed Build/Skip checklist. */
-export function buildClarifyQuestions(idea: string): string[] {
+export function buildClarifyQuestions(idea: string, abVariant: QualityAbVariant = "control"): string[] {
   const short = idea.trim().replace(/\s+/g, " ").slice(0, 48);
   const kind = detectIdeaKind(idea);
   const stack = resolveProductStack(idea);
   const q1 = `關於「${short}${idea.trim().length > 48 ? "…" : ""}」，有哪裡一定要客製（品牌色、文案、欄位、流程）？沒有就說「先用預設」。`;
+  // Outcome-focused — do not pitch programming languages/frameworks to the user.
   const q2 = stack.userConstrained
-    ? `技術棧你已提到偏 ${stack.frontend} / ${stack.backend}——這樣對嗎？要改請直接說。`
-    : "技術棧沒指定的話我會用 **React 前端 + Node.js 後端**；若要換成別的請直接說。";
+    ? `你提到想用 ${stack.frontend}${stack.backend !== "none" ? `／${stack.backend}` : ""}——這樣對嗎？要改請直接說。`
+    : "資料要能留存並在重新整理後還在嗎？還是這輪先做到畫面上能操作就好？";
   let q3 = "這次 MVP 刻意先不做哪些（例如登入、金流、後台）？核心流程與資料留存仍會做。";
   if (kind === "ecommerce") q3 = "購物車以外還要商品分類、庫存顯示，還是先單品＋加購＋訂單紀錄就好？";
-  if (kind === "landing") q3 = "CTA 送出後要怎樣（成功提示，還是 email／名單寫進後端留存）？";
-  if (kind === "portfolio") q3 = "作品要以圖牆為主，還是要點開看詳情／連結？資料要可後端增刪嗎？";
-  if (kind === "booking") q3 = "預約要選時段，還是自由填時間＋聯絡方式？紀錄要進後端 API。";
-  if (kind === "game") q3 = "玩法／計分有沒有一定要的規則？分數要不要進後端排行（可先本機＋API stub）？";
+  if (kind === "landing") q3 = "CTA 送出後要怎樣（成功提示，還是把名單／聯絡方式留下來之後能查）？";
+  if (kind === "portfolio") q3 = "作品要以圖牆為主，還是要點開看詳情／連結？作品資料要能新增修改嗎？";
+  if (kind === "booking") q3 = "預約要選時段，還是自由填時間＋聯絡方式？預約紀錄要能之後再查看嗎？";
+  if (kind === "game") q3 = "玩法／計分有沒有一定要的規則？分數要不要留下排行（可先簡化）？";
+  if (abVariant === "scope") {
+    q3 = thickClarifyExtraQuestion(kind);
+  }
   return [q1, q2, q3];
 }
 
@@ -70,7 +75,10 @@ export function mikeClarifyOpener(idea: string, questions: string[]): string {
  * Mock-agent clarify payload: idea-specific copy with real newlines (not a flat canned dump).
  * Used when Cursor CLI is mocked so the demo still looks like an agent turn.
  */
-export function buildMockAgentClarify(idea: string): {
+export function buildMockAgentClarify(
+  idea: string,
+  abVariant: QualityAbVariant = "control"
+): {
   message: string;
   questions: string[];
   draftBuild: string[];
@@ -104,7 +112,7 @@ export function buildMockAgentClarify(idea: string): {
     understood.push(`「${clean.slice(0, 36)}${clean.length > 36 ? "…" : ""}」這類應用`);
   }
 
-  const questions = buildClarifyQuestions(idea).map((q, i) => {
+  const questions = buildClarifyQuestions(idea, abVariant).map((q, i) => {
     // Tie Q1 back to concrete idea fragments when present
     if (i === 0 && kind === "landing" && mentions.cta) {
       return "CTA 表單要收集哪些欄位？送出後只要成功提示，還是要把 email 留存下來？";
@@ -115,7 +123,7 @@ export function buildMockAgentClarify(idea: string): {
     return q;
   });
 
-  const draft = buildScopeFromConversation(idea, []);
+  const draft = buildScopeFromConversation(idea, [], abVariant);
   const message = [
     `我理解你想做的是：`,
     ``,
@@ -139,7 +147,11 @@ export function buildMockAgentClarify(idea: string): {
 }
 
 /** Merge idea + user clarification turns into a working scope for implement. */
-export function buildScopeFromConversation(idea: string, clarifications: string[]): ScopeSummary {
+export function buildScopeFromConversation(
+  idea: string,
+  clarifications: string[],
+  abVariant: QualityAbVariant = "control"
+): ScopeSummary {
   const title = idea.trim().slice(0, 40) || "Untitled app";
   const kind = detectIdeaKind(idea);
   const notes = clarifications.map((c) => c.trim()).filter(Boolean);
@@ -148,12 +160,12 @@ export function buildScopeFromConversation(idea: string, clarifications: string[
   const stackLines = defaultStackScopeLines(stack);
 
   const baseBuild: Record<IdeaKind, string[]> = {
-    ecommerce: ["商品展示", "價格", "加入購物車", "購物車／訂單經 Node API 留存"],
-    landing: ["Hero", "賣點", "CTA", "表單提交寫入 Node API"],
-    portfolio: ["作品列表", "簡介", "互動詳情", "作品資料經 API"],
-    booking: ["預約表單", "送出回饋", "預約紀錄經 Node API"],
-    game: ["可玩核心迴圈", "計分／回饋", "重玩", "分數經 API 留存（可先簡化）"],
-    generic: ["核心產品流程", "React UI", "Node API 持久化"],
+    ecommerce: ["商品展示", "價格", "加入購物車", "購物車／訂單可留存"],
+    landing: ["Hero", "賣點", "CTA", "表單提交與名單留存"],
+    portfolio: ["作品列表", "簡介", "互動詳情", "作品資料可讀寫"],
+    booking: ["預約表單", "送出回饋", "預約紀錄可留存"],
+    game: ["可玩核心迴圈", "計分／回饋", "重玩", "分數可留存（可先簡化）"],
+    generic: ["核心產品流程", "可互動介面", "關鍵資料可留存"],
   };
   const baseSkip: Record<IdeaKind, string[]> = {
     ecommerce: ["金流結帳", "完整賣家後台", "庫存同步 ERP"],
@@ -164,11 +176,12 @@ export function buildScopeFromConversation(idea: string, clarifications: string[
     generic: ["帳號登入", "即時多人協作"],
   };
 
-  const build = [...stackLines, ...baseBuild[kind]];
+  const kindBuild = abVariant === "scope" ? thickBuildLines(kind) : baseBuild[kind];
+  const build = [...stackLines, ...kindBuild];
   const skip = [...baseSkip[kind]];
   if (stack.backend === "none") {
     // User asked frontend-only — drop API insistence from build labels later if needed
-    skip.push("獨立後端服務");
+    skip.push("另外架設資料服務");
   }
 
   for (const note of notes) {
@@ -192,7 +205,7 @@ export function buildScopeFromConversation(idea: string, clarifications: string[
 
   return {
     title,
-    build: unique(build).slice(0, 10),
+    build: unique(build).slice(0, abVariant === "scope" ? 14 : 10),
     skip: unique(skip).slice(0, 8),
   };
 }

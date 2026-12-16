@@ -98,12 +98,37 @@ export function resetActiveCursorTurnsForTests() {
   drainAbortControllers.clear();
 }
 
+/** Soft-steer limits (abuse / cost guards). */
+export const STEER_MAX_MESSAGE_CHARS = 4000;
+export const STEER_MAX_PENDING = 8;
+
+export function findSteerByIdempotency(
+  projectId: string,
+  idempotencyKey: string
+): SteerQueueItem | null {
+  const key = idempotencyKey.trim();
+  if (!key) return null;
+  return withDb((db) => {
+    ensureSteerCollection(db);
+    const hit = [...db.steer_queue]
+      .reverse()
+      .find(
+        (x) =>
+          x.project_id === projectId &&
+          x.idempotency_key === key &&
+          (x.status === "pending" || x.status === "draining" || x.status === "done")
+      );
+    return hit ? { ...hit } : null;
+  });
+}
+
 export function enqueueSteer(input: {
   projectId: string;
   messageId: string;
   text: string;
   boundRunId?: string | null;
   boundTurnKind?: string | null;
+  idempotencyKey?: string | null;
 }): SteerQueueItem {
   const item: SteerQueueItem = {
     id: ulid(),
@@ -114,9 +139,19 @@ export function enqueueSteer(input: {
     status: "pending",
     bound_run_id: input.boundRunId ?? null,
     bound_turn_kind: input.boundTurnKind ?? null,
+    idempotency_key: input.idempotencyKey?.trim() || null,
   };
   withDb((db) => {
     ensureSteerCollection(db);
+    const pendingCount = db.steer_queue.filter(
+      (x) => x.project_id === input.projectId && x.status === "pending"
+    ).length;
+    if (pendingCount >= STEER_MAX_PENDING) {
+      throw Object.assign(
+        new Error(`進行中補充已達上限（${STEER_MAX_PENDING} 則），請稍候目前步驟完成後再送。`),
+        { code: "validation_error" }
+      );
+    }
     db.steer_queue.push(item);
   });
   return item;

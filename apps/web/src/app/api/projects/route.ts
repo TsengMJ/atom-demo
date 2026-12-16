@@ -32,12 +32,20 @@ export async function POST(req: Request) {
     if (!userId) {
       return NextResponse.json({ error: { code: "unauthorized", message: "Login required" } }, { status: 401 });
     }
-    const project = createProject(typeof body.title === "string" ? body.title : "", userId);
+    const project = createProject(
+      typeof body.title === "string" ? body.title : "",
+      userId,
+      typeof body.abVariant === "string" ? body.abVariant : body.ab_variant
+    );
     return NextResponse.json({ project: toPublicProject(project) });
   }
 
   const { visitorId, isNew } = ensureVisitorId(req);
-  const project = createProject(typeof body.title === "string" ? body.title : "", visitorId);
+  const project = createProject(
+    typeof body.title === "string" ? body.title : "",
+    visitorId,
+    typeof body.abVariant === "string" ? body.abVariant : body.ab_variant
+  );
   const res = NextResponse.json({ project: toPublicProject(project) });
   if (isNew) res.headers.append("Set-Cookie", visitorCookieHeader(visitorId));
   return res;

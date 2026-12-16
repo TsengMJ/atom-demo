@@ -2,7 +2,6 @@ import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
-import { config } from "./config";
 import { loadDb, withDb, type Project } from "./store";
 
 const PORT_BASE = Number(process.env.RELAY_BACKEND_PORT_BASE || 18800);
@@ -13,6 +12,7 @@ type LiveBackend = {
   port: number;
   child: ChildProcess;
   pid: number;
+  sourceSig: string;
 };
 
 const live = new Map<string, LiveBackend>();
@@ -31,6 +31,10 @@ function pidPath(workspacePath: string) {
 
 function portEnvPath(workspacePath: string) {
   return path.join(relayDir(workspacePath), "backend.env");
+}
+
+function sourceSigPath(workspacePath: string) {
+  return path.join(relayDir(workspacePath), "backend.source-sig");
 }
 
 function preferPort(projectId: string): number {
@@ -120,6 +124,74 @@ function processAlive(pid: number): boolean {
   }
 }
 
+function readStoredSourceSig(workspacePath: string): string {
+  try {
+    return fs.readFileSync(sourceSigPath(workspacePath), "utf8").trim();
+  } catch {
+    return "";
+  }
+}
+
+function writeStoredSourceSig(workspacePath: string, sig: string) {
+  fs.mkdirSync(relayDir(workspacePath), { recursive: true });
+  fs.writeFileSync(sourceSigPath(workspacePath), sig, "utf8");
+}
+
+/**
+ * Fingerprint backend sources so we restart when Cursor updates routes
+ * while an old Express process is still healthy on /health.
+ */
+export function backendSourceFingerprint(workspacePath: string): string {
+  const backendDir = path.join(workspacePath, "backend");
+  const parts: string[] = [];
+  const consider = (p: string) => {
+    try {
+      const st = fs.statSync(p);
+      if (st.isFile()) parts.push(`${p}:${st.mtimeMs}:${st.size}`);
+    } catch {
+      /* ignore */
+    }
+  };
+  consider(path.join(backendDir, "package.json"));
+  const srcDir = path.join(backendDir, "src");
+  const walk = (dir: string, depth: number) => {
+    if (depth > 6 || !fs.existsSync(dir)) return;
+    let entries: string[] = [];
+    try {
+      entries = fs.readdirSync(dir);
+    } catch {
+      return;
+    }
+    for (const name of entries) {
+      if (name === "node_modules" || name.startsWith(".")) continue;
+      const full = path.join(dir, name);
+      let st: fs.Stats;
+      try {
+        st = fs.statSync(full);
+      } catch {
+        continue;
+      }
+      if (st.isDirectory()) {
+        walk(full, depth + 1);
+        continue;
+      }
+      if (!/\.(mjs|cjs|js|ts|json)$/i.test(name)) continue;
+      parts.push(`${full}:${st.mtimeMs}:${st.size}`);
+    }
+  };
+  walk(srcDir, 0);
+  parts.sort();
+  return parts.join("|");
+}
+
+/** True when a running backend was started from older sources (or never recorded). */
+export function isBackendSourceStale(workspacePath: string): boolean {
+  const current = backendSourceFingerprint(workspacePath);
+  if (!current) return false;
+  const stored = readStoredSourceSig(workspacePath);
+  return stored !== current;
+}
+
 async function npmInstallBackend(backendDir: string): Promise<void> {
   if (fs.existsSync(path.join(backendDir, "node_modules", "express"))) return;
   const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
@@ -149,7 +221,7 @@ async function npmInstallBackend(backendDir: string): Promise<void> {
   });
 }
 
-function spawnBackend(projectId: string, workspacePath: string, port: number): LiveBackend {
+function spawnBackend(projectId: string, workspacePath: string, port: number, sourceSig: string): LiveBackend {
   const backendDir = path.join(workspacePath, "backend");
   const entry = path.join(backendDir, "src", "server.mjs");
   if (!fs.existsSync(entry)) {
@@ -165,7 +237,8 @@ function spawnBackend(projectId: string, workspacePath: string, port: number): L
   fs.mkdirSync(relayDir(workspacePath), { recursive: true });
   fs.writeFileSync(pidPath(workspacePath), String(child.pid), "utf8");
   fs.writeFileSync(portEnvPath(workspacePath), `PORT=${port}\n`, "utf8");
-  const rec: LiveBackend = { projectId, port, child, pid: child.pid };
+  writeStoredSourceSig(workspacePath, sourceSig);
+  const rec: LiveBackend = { projectId, port, child, pid: child.pid, sourceSig };
   live.set(projectId, rec);
   child.on("exit", () => {
     const cur = live.get(projectId);
@@ -174,8 +247,24 @@ function spawnBackend(projectId: string, workspacePath: string, port: number): L
   return rec;
 }
 
-/** Ensure this project's Express is listening on its allocated port. */
-export async function ensureProjectBackend(projectId: string): Promise<number> {
+async function waitPortFree(port: number, timeoutMs = 4000): Promise<void> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (await isPortFree(port)) return;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+}
+
+export type EnsureBackendOpts = {
+  /** Kill and respawn even when health + source sig look fine. */
+  forceRestart?: boolean;
+};
+
+/** Ensure this project's Express is listening on its allocated port (fresh sources). */
+export async function ensureProjectBackend(
+  projectId: string,
+  opts?: EnsureBackendOpts
+): Promise<number> {
   const project = getProjectRow(projectId);
   if (!project) throw new Error("not_found");
   const backendPkg = path.join(project.workspace_path, "backend", "package.json");
@@ -184,27 +273,34 @@ export async function ensureProjectBackend(projectId: string): Promise<number> {
   }
 
   const port = await allocateBackendPort(projectId);
-  if (await healthOk(port)) return port;
+  const sourceSig = backendSourceFingerprint(project.workspace_path);
+  const stale = opts?.forceRestart || isBackendSourceStale(project.workspace_path);
+  const healthy = await healthOk(port);
 
-  const cached = live.get(projectId);
-  if (cached && cached.port === port && processAlive(cached.pid)) {
-    for (let i = 0; i < 20; i++) {
-      if (await healthOk(port)) return port;
-      await new Promise((r) => setTimeout(r, 200));
-    }
+  if (healthy && !stale) {
+    return port;
   }
 
-  const stalePid = readPidFile(project.workspace_path);
-  if (stalePid && processAlive(stalePid)) {
-    try {
-      process.kill(stalePid, "SIGTERM");
-    } catch {
-      /* ignore */
+  // Health OK but sources changed (or force): stop before respawn.
+  // Or health down: clear stale pid and start.
+  stopProjectBackend(projectId);
+  await waitPortFree(port);
+
+  // If something else still holds the port, last-resort SIGKILL
+  if (!(await isPortFree(port))) {
+    const leftover = readPidFile(project.workspace_path);
+    if (leftover && processAlive(leftover)) {
+      try {
+        process.kill(leftover, "SIGKILL");
+      } catch {
+        /* ignore */
+      }
+      await waitPortFree(port, 2000);
     }
   }
 
   await npmInstallBackend(path.join(project.workspace_path, "backend"));
-  spawnBackend(projectId, project.workspace_path, port);
+  spawnBackend(projectId, project.workspace_path, port, sourceSig || `spawn:${Date.now()}`);
 
   for (let i = 0; i < 40; i++) {
     if (await healthOk(port)) return port;
