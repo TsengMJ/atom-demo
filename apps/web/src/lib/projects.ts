@@ -84,7 +84,6 @@ import {
   requeueDrainingSteer,
   STEER_MAX_MESSAGE_CHARS,
 } from "./soft-steer";
-
 function bindCursorSessionEvents(projectId: string, onEvent: (e: RunnerEvent) => void) {
   return (e: RunnerEvent) => {
     if (e.type === "session" && e.chatId) updateProjectCursorChat(projectId, e.chatId);
@@ -1475,25 +1474,24 @@ function finishDecompose(projectId: string, runId: string, idea: string) {
 }
 
 function clarifyAgentPrompt(idea: string, resumeHint?: string, abVariant: QualityAbVariant = "control"): string {
-  const depth =
-    abVariant === "scope"
-      ? `\nSCOPE A/B (scope): draftBuild must list a shippable multi-section product surface (brand hero, nav/anchors, ≥3 content blocks, media, primary conversion + states, persistence) — not 3-4 thin MVP bullets.\n`
-      : "";
+  void abVariant;
   return `You are Mike (team lead) on Relay. The user idea is:
 """
 ${idea}
 """
 This may come from free typing OR a starter chip — treat both the same.
 ${resumeHint || ""}
-${depth}
+
+SCOPE DEPTH (default): draftBuild must list a shippable multi-section product surface (brand hero, nav/anchors, ≥3 content blocks, media, primary conversion + states, persistence) — not 3-4 thin MVP bullets.
+
 ${stackPolicyForPrompt(idea)}
 
 Write UTF-8 file clarify.json in this workspace with ONE JSON object:
 {
-  "message": "Traditional Chinese. Natural teammate voice. Restate understanding briefly, ask 2-3 specific clarifying questions about the PRODUCT (flow, content, data kept). Invite 確認開始建置 when ready. Do NOT pitch or list programming languages/frameworks. Do NOT use fixed templates like「收到，已記進這次範圍」or quote-block echo of the user. No Build/Skip dump. No modal.",
+  "message": "Traditional Chinese. Natural teammate voice. Restate understanding briefly, ask 2-3 specific clarifying questions about the PRODUCT (flow, content, completeness — closer to launch than a sparse demo). Invite 確認開始建置 when ready. Do NOT pitch or list programming languages/frameworks. Do NOT use fixed templates like「收到，已記進這次範圍」or quote-block echo of the user. No Build/Skip dump. No modal.",
   "questions": ["…","…"],
-  "draftBuild": ["… product outcomes e.g. 可預覽介面、核心流程、資料留存 — not framework names …"],
-  "draftSkip": ["… MVP cuts like payments/auth — NOT 'no backend' unless user asked …"]
+  "draftBuild": ["… shippable surface e.g. 品牌首屏、導覽、≥3 內容區、影像、主轉換＋狀態、資料留存 — not framework names …"],
+  "draftSkip": ["… true cuts like payments/auth/CMS — NOT content depth or media …"]
 }
 Do not implement the app yet. Be specific to THIS idea's nouns (hero, CTA, cart, game rules, etc.). Goal: a real shippable product experience, not a demo shell.`;
 }
@@ -2268,7 +2266,7 @@ async function implementWithCursor(
     abPrompt,
     `USER-FACING NOTES (chat/progress): describe outcomes (可預覽、流程、資料留存). Never boast about languages/frameworks unless the user asked.`,
     `Required deliverables (in this order, same session):`,
-    `0) RESEARCH FIRST (before any preview.html) — study 2–4 mainstream / category-leading products similar to THIS idea (real sites or well-known product UIs). Write findings to .relay/presentation-research.md with: references (name + URL if known), layout patterns (hero, nav, sections, forms, proof), visual density / typography / motion cues, and 3–6 concrete presentation decisions you will copy or adapt. Do NOT invent a bare form-on-white or generic card grid without this step.`,
+    `0) RESEARCH FIRST (before any preview.html) — study 2–4 mainstream / category-leading products similar to THIS idea (real sites or well-known product UIs). Write findings to .relay/presentation-research.md with: references (name + URL if known), layout patterns (hero, nav, sections, forms, proof), **desktop vs mobile (H5) layout differences**, visual density / typography / motion cues, and 3–6 concrete presentation decisions you will copy or adapt. Do NOT invent a bare form-on-white or generic card grid without this step.`,
     `1) Then write root preview.html — a self-contained interactive HTML prototype that IMPLEMENTS those research decisions (inline CSS/JS OK; must use assets/ from the media plan). Quality bar: first viewport should feel like a credible product landing/app surface (brand presence, real imagery/video if provided, clear hierarchy, intentional motion 2–3 places). Avoid toy/demo sparseness. Relay Preview shows this until frontend/dist exists; interim only, not the final product.`,
     `2) Then frontend/ — Vite + React + TypeScript product UI matching the idea end-to-end AND carrying forward the same presentation quality from research + preview.html (forms, lists, game loop, checkout, etc.).`,
     `3) backend/ — Node.js + Express API with real persistence (file/SQLite ok for MVP). UI must call this API for create/read of core data — not localStorage-only.`,
@@ -2277,6 +2275,13 @@ async function implementWithCursor(
     `6) Keep scope.md in sync.`,
     `7) Domain logic must match THIS idea — replace scaffold stubs with real flows.`,
     `8) Frontend API base: if window path is /api/projects/:id/app/*, fetch /api/projects/:id/backend/... (Relay HTTPS proxy). Attach header x-relay-share from window.__RELAY_SHARE__ when present. Do NOT hardcode http://127.0.0.1:8787 in production builds — mixed content blanks Preview.`,
+    `9) RESPONSIVE Web + H5 (mandatory — Relay Preview toggles desktop ↔ ~390px mobile):`,
+    `   - Include <meta name="viewport" content="width=device-width, initial-scale=1"> on every HTML entry.`,
+    `   - Layout MUST work at both ~1280px desktop and ~390px mobile: no horizontal scroll, no clipped text/buttons, no fixed desktop-only widths that overflow the phone frame.`,
+    `   - Use fluid width (%, max-width, flex/grid wrap) + CSS breakpoints (e.g. @media (max-width: 768px)); stack columns on small screens; hero/images scale with object-fit; nav collapses or wraps.`,
+    `   - Touch targets ≥44px on mobile; forms and CTAs usable in the narrow column; avoid hover-only critical actions.`,
+    `   - Self-check before finish: mentally (or via CSS) verify both desktop and H5; fix overflow/overlap if either fails.`,
+    `10) After build, Relay will open Preview in a real browser (desktop + ~390 H5), screenshot, and flag overflow/empty/error. If issues are found you will get a remediation turn — fix them in frontend/ (and preview.html if still used). Prefer using browser/computer-use tools yourself when available before stopping.`,
     mediaPlanPromptBlock(seededMedia.plan, seededMedia.files),
     `Session: this project is bound to one Cursor chat — continue that thread when possible. Context files: .relay/chat-history.md and .relay/context.md.`,
   ]
@@ -2486,6 +2491,81 @@ async function implementWithCursor(
             ? `品質閘門通過（${qualityScore.total}/20）`
             : `品質仍偏低（${qualityScore.total}/20），先交付現況`
         );
+      }
+
+      // Browser / computer-use QA: real Chromium against Preview (Web + H5)
+      if (builtFinal.ok && uiQaEnabled() && !ac.signal.aborted) {
+        pushStep("瀏覽器檢查 Preview（Web／H5）…");
+        flushProgress(true);
+        try {
+          let qaReport = await runPreviewUiQa({
+            projectId,
+            shareToken: proj.share_token,
+            workspacePath: proj.workspace_path,
+            signal: ac.signal,
+          });
+          if (qaReport.skipped) {
+            pushStep(`瀏覽器檢查略過：${qaReport.skipped}`);
+          } else if (!uiQaNeedsRemediation(qaReport)) {
+            pushStep(
+              qaReport.ok
+                ? "瀏覽器檢查通過（桌面＋H5）"
+                : `瀏覽器檢查有基礎設施問題（${qaReport.issues.map((i) => i.code).join(", ") || "unknown"}），先交付`
+            );
+          } else if (!config.mockCursor) {
+            pushStep(`發現 ${qaReport.issues.length} 個版面問題，請 Cursor 修復…`);
+            flushProgress(true);
+            const fixPrompt = formatUiQaRemediationPrompt(qaReport, project.idea);
+            await runWithRetry(
+              {
+                runId: `${runId}:uiqa`,
+                projectId,
+                workspacePath: proj.workspace_path,
+                prompt: fixPrompt,
+                chatId: chatIdForRun,
+                heartbeatTimeoutMs: config.heartbeatTimeoutMs,
+                hardTimeoutMs: Math.min(implementHardTimeoutMs, 600_000),
+              },
+              onEvent,
+              {
+                maxAttempts: 1,
+                backoffMs: [400],
+                signal: ac.signal,
+                executeAttempt: (input, ev, signal) =>
+                  runProjectCursorAttempt(projectId, input, ev, signal),
+              }
+            );
+            builtFinal = await buildFrontendApp(proj.workspace_path, {
+              onLog: (line) => pushStep(line.slice(0, 240)),
+            });
+            if (builtFinal.ok) {
+              setPreviewData(projectId, buildPreviewSeed(getProject(projectId)!));
+              pushStep("修復後重建完成，重新檢查…");
+              try {
+                await ensureProjectBackend(projectId, { forceRestart: true });
+              } catch {
+                /* ignore */
+              }
+              qaReport = await runPreviewUiQa({
+                projectId,
+                shareToken: getProject(projectId)!.share_token,
+                workspacePath: proj.workspace_path,
+                signal: ac.signal,
+              });
+              pushStep(
+                uiQaNeedsRemediation(qaReport)
+                  ? `瀏覽器複檢仍有 ${qaReport.issues.length} 項，先交付現況（見 .relay/ui-qa.md）`
+                  : "瀏覽器複檢通過（桌面＋H5）"
+              );
+            } else {
+              pushStep(`修復後建置失敗：${builtFinal.message}`);
+            }
+          } else {
+            pushStep(`瀏覽器檢查發現 ${qaReport.issues.length} 項（mock 略過修復）`);
+          }
+        } catch (e) {
+          pushStep(`瀏覽器檢查失敗：${e instanceof Error ? e.message : String(e)}`);
+        }
       }
 
       if (!fenceOk()) {

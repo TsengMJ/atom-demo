@@ -11,7 +11,7 @@ export function parseQualityAbVariant(raw: unknown): QualityAbVariant {
   return "control";
 }
 
-/** Thicker Build lists — treatment `scope`. */
+/** Default Build lists — shippable multi-section surface (promoted from A/B `scope`). */
 export function thickBuildLines(kind: string): string[] {
   const common = [
     "品牌導向首屏（名稱主導＋一句價值主張＋主 CTA）",
@@ -21,6 +21,7 @@ export function thickBuildLines(kind: string): string[] {
     "主轉換流程＋成功／錯誤／空狀態",
     "關鍵資料可留存並重新整理後仍在",
     "頁尾與次要資訊",
+    "響應式：桌面 Web 與手機 H5（~390px）皆可用，無橫向溢出／裁切",
   ];
   if (kind === "ecommerce") {
     return [
@@ -77,27 +78,35 @@ export function thickClarifyExtraQuestion(kind: string): string {
   return "這次要接近真實上線產品感（多區塊、狀態、影像），還是先極簡可操作就好？";
 }
 
+/** Default scope-depth guidance (always on — promoted from A/B `scope` arm). */
+export function scopeDepthPromptBlock(): string {
+  return [
+    `SCOPE DEPTH: Treat scope.md Build lines as a minimum product surface, not a suggestion.`,
+    `Ship every Build bullet as a visible UI/flow. Do not collapse into a single form or sparse card grid.`,
+  ].join("\n");
+}
+
 /** Extra implement prompt lines per variant (agent-facing). */
 export function qualityAbPromptBlock(variant: QualityAbVariant): string {
-  if (variant === "control") return "";
+  // Scope depth is default for all arms (including control).
+  const scopeDepth = scopeDepthPromptBlock();
+  if (variant === "control" || variant === "scope") return scopeDepth;
   if (variant === "gate") {
     return [
+      scopeDepth,
       `QUALITY GATE (variant=gate): Before finishing you MUST have:`,
       `- .relay/presentation-research.md with ≥2 references and ≥3 concrete presentation decisions`,
       `- Multi-section product UI (nav/anchors, hero, ≥3 content blocks, primary CTA/form, footer) — not a single card form`,
+      `- Responsive Web + H5: usable at ~1280px and ~390px (no horizontal scroll, stacked columns, fluid media)`,
       `- Seeded assets/ files actually referenced in the UI`,
       `- Empty/success/error states for the main conversion flow`,
+      `Relay will browser-QA Preview after build; fix any overflow/empty/error findings in a remediation turn.`,
       `If any are missing, fix them in this session before stopping.`,
-    ].join("\n");
-  }
-  if (variant === "scope") {
-    return [
-      `SCOPE DEPTH (variant=scope): Treat scope.md Build lines as a minimum product surface, not a suggestion.`,
-      `Ship every Build bullet as a visible UI/flow. Do not collapse into a single form or sparse card grid.`,
     ].join("\n");
   }
   if (variant === "scaffold") {
     return [
+      scopeDepth,
       `SCAFFOLD (variant=scaffold): Workspace may already contain a rich layout skeleton under frontend/ (+ preview.html).`,
       `Keep the information architecture and visual density. Replace copy/branding for THIS idea, wire real assets + API.`,
       `Do NOT simplify back into a white form-on-card demo.`,
@@ -105,13 +114,14 @@ export function qualityAbPromptBlock(variant: QualityAbVariant): string {
   }
   if (variant === "process") {
     return [
+      scopeDepth,
       `PROCESS (variant=process) — two waves in one session (do not skip wave 1):`,
       `Wave 1 (majority of effort): presentation-research.md + polished root preview.html that already feels shippable (brand, media, multi-section, motion).`,
       `Wave 2: port that same quality into frontend/ + backend persistence. Prefer matching preview.html fidelity over inventing a thinner React UI.`,
       `You have an extended time budget — use it for polish, not early stop after a minimal form.`,
     ].join("\n");
   }
-  return "";
+  return scopeDepth;
 }
 
 export type QualityScoreBreakdown = {
@@ -161,6 +171,10 @@ export function scoreWorkspaceQuality(files: {
   } else if (researchMd.length > 400) {
     research += 1;
   }
+  if (/mobile|H5|響應|responsive|breakpoint|斷點|390|768/i.test(researchMd)) {
+    research = Math.min(4, research + 1);
+    notes.push("research: desktop vs mobile/H5 noted");
+  }
   research = Math.min(4, research);
 
   const ui = `${files.previewHtml || ""}\n${files.appTsx || ""}\n${files.frontendSrcBlob || ""}`;
@@ -199,6 +213,11 @@ export function scoreWorkspaceQuality(files: {
   if (/@keyframes|animation:|transition:/i.test(css)) polish += 1;
   if (/linear-gradient|radial-gradient|backdrop-filter/i.test(css)) polish += 1;
   if (!/簡易.*Demo|骨架：請改成/i.test(ui)) polish += 1;
+  // Responsive Web + H5 signal (viewport + breakpoint)
+  if (/viewport.*width\s*=\s*device-width/i.test(ui) && /@media\s*\(/i.test(css)) {
+    polish += 1;
+    notes.push("responsive: viewport + @media");
+  }
   polish = Math.min(3, polish);
 
   const total = research + structure + media + persistence + polish;

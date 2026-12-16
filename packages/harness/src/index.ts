@@ -45,6 +45,7 @@ export {
   parseQualityAbVariant,
   thickBuildLines,
   thickClarifyExtraQuestion,
+  scopeDepthPromptBlock,
   qualityAbPromptBlock,
   scoreWorkspaceQuality,
   QUALITY_GATE_PASS_TOTAL,

@@ -19,14 +19,15 @@ describe("clarify", () => {
     const qs = buildClarifyQuestions("幫我做一個電商商品頁");
     expect(qs.length).toBeGreaterThanOrEqual(2);
     expect(qs.join(" ")).toMatch(/客製|購物|預設/);
-    expect(qs.join(" ")).toMatch(/留存|操作/);
+    expect(qs.join(" ")).toMatch(/留存|操作|上線|商店/);
     expect(qs.join(" ")).not.toMatch(/React|Node\.js|TypeScript|Vite/);
     expect(mikeClarifyOpener("電商", qs)).toMatch(/確認開始建置/);
   });
 
-  it("scope build lines are outcome-oriented", () => {
+  it("scope build lines are thick and outcome-oriented", () => {
     const scope = buildScopeFromConversation("幫我做作品集", []);
-    expect(scope.build.join(" ")).toMatch(/介面|留存/);
+    expect(scope.build.join(" ")).toMatch(/介面|留存|首屏|作品/);
+    expect(scope.build.length).toBeGreaterThanOrEqual(8);
     expect(scope.build.join(" ")).not.toMatch(/Vite \+ React|Express/);
   });
 

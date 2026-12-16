@@ -29,9 +29,16 @@ Ship a **real runnable product**, not a static HTML demo.
 - Context: \`.relay/chat-history.md\` (Relay dialogue) and \`.relay/context.md\` (paths). On a new Cursor session, read these before continuing.
 
 ## Preview & presentation research
-1. **Before** \`preview.html\`: research 2–4 mainstream similar products; write \`.relay/presentation-research.md\` (references, layout/visual patterns, concrete decisions).
+1. **Before** \`preview.html\`: research 2–4 mainstream similar products; write \`.relay/presentation-research.md\` (references, layout/visual patterns, **desktop vs mobile/H5**, concrete decisions).
 2. Write root \`preview.html\` that applies those decisions — credible first viewport, real media from \`assets/\`, not a sparse toy form. Interim only.
 3. Ship \`frontend/dist/\` (Vite) with the same presentation quality — Preview prefers dist when ready.
+
+## Responsive Web + H5 (mandatory)
+Relay Preview switches between full-width Web and ~390px mobile. Both MUST look correct:
+- \`viewport\` meta on HTML entries; fluid layouts (flex/grid + \`max-width\` media queries).
+- No horizontal scroll / clipped controls at ~390px; stack multi-column sections on small screens.
+- Images scale (\`max-width:100%\`, \`object-fit\`); touch targets usable on phone; do not rely on hover for core actions.
+- After implement, Relay opens Preview in a real browser (desktop + H5) and may send a remediation turn if overflow/empty/error is found.
 `,
 
     "README.md": `# ${title}

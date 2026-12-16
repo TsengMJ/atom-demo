@@ -13,18 +13,19 @@ describe("quality-ab", () => {
     expect(parseQualityAbVariant("nope")).toBe("control");
   });
 
-  it("thick scope expands build and changes Q3", () => {
-    const thin = buildScopeFromConversation("幫我做車商 Landing", [], "control");
-    const thick = buildScopeFromConversation("幫我做車商 Landing", [], "scope");
-    expect(thick.build.length).toBeGreaterThan(thin.build.length);
-    expect(thick.build.join(" ")).toMatch(/社會證明|首屏/);
-    const qs = buildClarifyQuestions("幫我做車商 Landing", "scope");
+  it("thick scope is the default for all arms", () => {
+    const control = buildScopeFromConversation("幫我做車商 Landing", [], "control");
+    const scopeArm = buildScopeFromConversation("幫我做車商 Landing", [], "scope");
+    expect(control.build.join(" ")).toMatch(/社會證明|首屏/);
+    expect(scopeArm.build.length).toBe(control.build.length);
+    const qs = buildClarifyQuestions("幫我做車商 Landing");
     expect(qs[2]).toMatch(/上線|社會證明|品牌/);
   });
 
-  it("gate prompt mentions research checklist", () => {
+  it("control and gate prompts include scope depth; gate adds checklist", () => {
+    expect(qualityAbPromptBlock("control")).toMatch(/SCOPE DEPTH/);
     expect(qualityAbPromptBlock("gate")).toMatch(/presentation-research/);
-    expect(qualityAbPromptBlock("control")).toBe("");
+    expect(qualityAbPromptBlock("gate")).toMatch(/SCOPE DEPTH/);
   });
 
   it("scores richer workspaces higher", () => {

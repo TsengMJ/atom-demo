@@ -84,8 +84,9 @@ npx relay-asset-gen --project "$PROJECT_ID" --prompt "..." --filename "icon.png"
 
 同一 Cursor session 內 MUST：
 
-1. **先調研呈現**：針對構想類別研究 2–4 個業界主流／相似產品的呈現方式；寫入 `.relay/presentation-research.md`（參考來源、版面／視覺模式、將採用的具體決策）。禁止未調研就直接丟出空白表單／通用卡片牆。
+1. **先調研呈現**：針對構想類別研究 2–4 個業界主流／相似產品的呈現方式；寫入 `.relay/presentation-research.md`（參考來源、版面／視覺模式、**桌面 Web 與手機 H5 差異**、將採用的具體決策）。禁止未調研就直接丟出空白表單／通用卡片牆。
 2. **再**寫入根目錄 `preview.html`（自包含互動 HTML 原型，落實上述決策，並使用 `assets/` 媒體）— Relay Preview 在尚無 `frontend/dist` 時展示此檔；首屏須有可信的產品感（層級、影像／影片、克制動效），不得過於簡易。
 3. **再**完成 `frontend/`（Vite + React，延續同一呈現品質）與 `backend/`；`frontend/dist` 就緒後 Preview 優先改吃 dist
+4. **響應式 Web + H5（必做）**：Relay Preview 可切換全寬桌面與約 390px 手機框。兩端皆須可用——`viewport` meta、流體寬度／斷點、小屏直向堆疊；禁止橫向捲動、按鈕／文字被裁切、僅桌面固定寬導致溢出；圖片可縮放；核心操作不得只靠 hover。
 
 `preview.html` 為 interim，不是最終產品；呈現調研是為了抬高 interim 與最終 UI 的下限。
