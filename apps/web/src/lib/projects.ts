@@ -25,13 +25,34 @@ import {
   type RunnerEvent,
   type StartAttemptInput,
 } from "@relay/cursor-runner";
-import { generateHiggsfieldImage, generateImage } from "@relay/asset-gen";
 import { loadDb, withDb, type Project, type ChatMessage, type Asset } from "./store";
 import { assertInsideWorkspace, safeBasename } from "./paths";
 import { getAssetPipelineReadiness } from "./asset-pipeline";
 import { clientIp, tryAcquireRunSlot } from "./rate-limit";
+import { isAuthEnabled, readSessionUserId } from "./auth";
+import { readVisitorId } from "./visitor";
 import { buildFrontendApp, hasFrontendDist, hasWorkspaceProduct } from "./frontend-build";
 import { startLivePreviewBuilder } from "./live-preview";
+import {
+  buildMediaPlan,
+  detectMediaKind,
+  materializeMediaPlan,
+  mediaPlanPromptBlock,
+} from "./media-plan";
+import { stopProjectBackend } from "./project-backend";
+import {
+  assertFenceOn,
+  assertFenceOrReject,
+  claimImplementOn,
+  completeClaimOn,
+  expireStaleClaims,
+  expireStaleClaimsOn,
+  fenceStillValid,
+  hasActiveImplementClaimOn,
+  invalidateClaimOn,
+  rejectBusyOn,
+  renewLease,
+} from "./work-claim";
 import {
   ensureProjectCursorChat,
   writeRelayAgentContext,
@@ -40,6 +61,22 @@ import {
   isCursorSessionDeadError,
   updateProjectCursorChat,
 } from "./cursor-session";
+import {
+  abortProjectDrain,
+  beginCursorTurn,
+  buildSteerDrainPrompt,
+  claimPendingSteerItems,
+  clearDrainAbort,
+  discardSteerForRun,
+  endCursorTurn,
+  enqueueSteer,
+  getActiveCursorTurn,
+  hasActiveCursorTurn,
+  listPendingSteer,
+  markSteerItemsDone,
+  registerDrainAbort,
+  requeueDrainingSteer,
+} from "./soft-steer";
 
 function bindCursorSessionEvents(projectId: string, onEvent: (e: RunnerEvent) => void) {
   return (e: RunnerEvent) => {
@@ -81,16 +118,183 @@ async function runProjectCursorAttempt(
   return result;
 }
 
+function enqueueFollowUpMessage(projectId: string, trimmed: string) {
+  const turn = getActiveCursorTurn(projectId);
+  const runId =
+    turn?.runId ||
+    loadDb().runs.find(
+      (r) => r.project_id === projectId && ["queued", "running", "awaiting_confirm"].includes(r.status)
+    )?.id ||
+    null;
+  const userMessageId = insertMessage(projectId, "user", trimmed, {
+    type: "steer",
+    status: "queued",
+    reason: "mid_turn_followup",
+    bound_run_id: runId || undefined,
+  });
+  // Fold into idea notes when aligning so confirm scope still sees the supplement
+  const project = getProject(projectId);
+  if (project?.status === "awaiting_confirm") {
+    withDb((db) => {
+      const p = db.projects.find((x) => x.id === projectId);
+      if (p) {
+        const prev = p.idea || "";
+        if (!prev.includes(trimmed)) {
+          p.idea = `${prev}\n[客製] ${trimmed}`.trim();
+          p.updated_at = now();
+        }
+      }
+    });
+    writeScopeFromChat(projectId);
+  }
+  enqueueSteer({
+    projectId,
+    messageId: userMessageId,
+    text: trimmed,
+    boundRunId: runId,
+    boundTurnKind: turn?.kind || null,
+  });
+  writeRelayAgentContext(projectId);
+  return {
+    messageId: userMessageId,
+    intent: "steer" as const,
+    steered: true as const,
+    queued: true as const,
+    runId,
+  };
+}
+
+function finishCursorTurn(
+  projectId: string,
+  token: string | null | undefined,
+  opts?: { cancelled?: boolean; skipDrain?: boolean; runId?: string | null }
+) {
+  if (opts?.cancelled) {
+    discardSteerForRun(projectId, opts.runId ?? null);
+    abortProjectDrain(projectId);
+  }
+  const ended = endCursorTurn(projectId, token ?? undefined);
+  if (!ended) return;
+  if (!opts?.cancelled && !opts?.skipDrain) {
+    void drainSteerIfNeeded(projectId);
+  }
+}
+
+async function drainSteerIfNeeded(projectId: string) {
+  if (hasActiveCursorTurn(projectId)) return;
+  const projectGate = getProject(projectId);
+  // Do not auto-advance builds from a failed/cancelled project state
+  if (projectGate && ["failed", "cancelled"].includes(projectGate.status)) return;
+
+  const pending = listPendingSteer(projectId);
+  if (!pending.length) return;
+  const drainToken = beginCursorTurn(projectId, "steer_drain");
+  if (!drainToken) return;
+
+  const items = claimPendingSteerItems(projectId);
+  if (!items.length) {
+    endCursorTurn(projectId, drainToken);
+    return;
+  }
+
+  const project = getProject(projectId);
+  if (!project) {
+    requeueDrainingSteer(items.map((i) => i.id));
+    endCursorTurn(projectId, drainToken);
+    return;
+  }
+
+  const ac = new AbortController();
+  registerDrainAbort(projectId, ac);
+  try {
+    if (ac.signal.aborted) {
+      requeueDrainingSteer(items.map((i) => i.id));
+      return;
+    }
+    writeRelayAgentContext(projectId);
+    insertMessage(projectId, "mike", "已收到你的補充，接著處理。", {
+      type: "steer",
+      stage: "draining",
+      count: items.length,
+    });
+    const prompt = buildSteerDrainPrompt(items.map((i) => i.text));
+    const result = await runProjectCursorAttempt(
+      projectId,
+      {
+        runId: `steer:${items[0]!.id}`,
+        projectId,
+        workspacePath: project.workspace_path,
+        prompt,
+        attemptNo: 1,
+        heartbeatTimeoutMs: Math.min(config.heartbeatTimeoutMs, 120_000),
+        hardTimeoutMs: Math.min(config.hardTimeoutMs, 300_000),
+      },
+      () => {
+        /* drain progress optional */
+      },
+      ac.signal
+    );
+    if (ac.signal.aborted) {
+      requeueDrainingSteer(items.map((i) => i.id));
+      return;
+    }
+    if (!result.ok) {
+      requeueDrainingSteer(items.map((i) => i.id));
+      insertMessage(
+        projectId,
+        "mike",
+        `補充接續未完成（${result.message}）。你可以再送一次。`,
+        { type: "steer", status: "error" }
+      );
+      return;
+    }
+    markSteerItemsDone(items.map((i) => i.id));
+    for (const it of items) {
+      updateMessage(it.message_id, {
+        activity: { type: "steer", status: "applied", reason: "mid_turn_followup" },
+      });
+    }
+    insertMessage(projectId, "mike", "已依你的補充繼續。", {
+      type: "steer",
+      status: "applied",
+    });
+  } catch (e) {
+    requeueDrainingSteer(items.map((i) => i.id));
+    if (!ac.signal.aborted) {
+      insertMessage(projectId, "system", e instanceof Error ? e.message : String(e), {
+        type: "steer",
+        status: "error",
+      });
+    }
+  } finally {
+    clearDrainAbort(projectId, ac);
+    endCursorTurn(projectId, drainToken);
+    const p = getProject(projectId);
+    if (p && !["failed", "cancelled"].includes(p.status) && listPendingSteer(projectId).length) {
+      void drainSteerIfNeeded(projectId);
+    }
+  }
+}
+
 /** Optional request context for concurrency limits when confirming via chat */
 let lastRequestForLimits: Request | null = null;
 export function setMessageRequestContext(req: Request | null) {
   lastRequestForLimits = req;
 }
 
+function actorFromLastRequest(): string | null {
+  if (!lastRequestForLimits) return null;
+  if (isAuthEnabled()) return readSessionUserId(lastRequestForLimits);
+  return readVisitorId(lastRequestForLimits);
+}
+
 export type ProjectRow = Project;
 
-/** Visitor-safe project DTO (no absolute paths / Cursor session ids). */
-export type PublicProject = Omit<Project, "workspace_path" | "cursor_chat_id">;
+/** Visitor-safe project DTO (no absolute paths / Cursor session ids / owner ids). */
+export type PublicProject = Omit<
+  Project,
+  "workspace_path" | "cursor_chat_id" | "owner_visitor_id" | "backend_port"
+>;
 
 export type PublicAsset = Omit<Asset, "path"> & { relativePath: string };
 
@@ -102,7 +306,14 @@ function now() {
 }
 
 export function toPublicProject(p: Project): PublicProject {
-  const { workspace_path: _w, cursor_chat_id: _c, ...rest } = p;
+  const {
+    workspace_path: _w,
+    cursor_chat_id: _c,
+    owner_visitor_id: _o,
+    backend_port: _b,
+    ...rest
+  } = p;
+  // Never expose owner_visitor_id on public DTOs (share read must stay read-only).
   return rest;
 }
 
@@ -488,14 +699,18 @@ export function deleteProject(projectId: string) {
     runAbortControllers.get(runId)?.abort();
     runAbortControllers.delete(runId);
   }
+  stopProjectBackend(projectId);
 
   withDb((db) => {
+    invalidateClaimOn(db, projectId, "delete_project");
     const runIdSet = new Set(db.runs.filter((r) => r.project_id === projectId).map((r) => r.id));
     db.attempts = db.attempts.filter((a) => !runIdSet.has(a.run_id));
     db.runs = db.runs.filter((r) => r.project_id !== projectId);
     db.chat_messages = db.chat_messages.filter((m) => m.project_id !== projectId);
     db.assets = db.assets.filter((a) => a.project_id !== projectId);
     db.preview_app_data = db.preview_app_data.filter((p) => p.project_id !== projectId);
+    if (db.work_items) db.work_items = db.work_items.filter((w) => w.project_id !== projectId);
+    if (db.claim_events) db.claim_events = db.claim_events.filter((e) => e.project_id !== projectId);
     db.projects = db.projects.filter((p) => p.id !== projectId);
   });
 
@@ -526,10 +741,27 @@ function findPendingAmbiguousMessage(projectId: string) {
 }
 
 export function postMessage(projectId: string, text: string, idempotencyKey?: string) {
+  expireStaleClaims();
   const project = getProject(projectId);
   if (!project) throw Object.assign(new Error("not_found"), { code: "not_found" });
   const trimmed = text.trim();
   if (trimmed.length < 2) throw Object.assign(new Error("Message too short"), { code: "validation_error" });
+
+  const midTurn =
+    hasActiveCursorTurn(projectId) || ["queued", "running"].includes(project.status);
+  // Confirm-start while build is running/queued → busy (FR-007), never soft-steer enqueue
+  if (isScopeConfirmPhrase(trimmed) && ["queued", "running"].includes(project.status)) {
+    throw Object.assign(new Error("建置已在進行"), { code: "busy" });
+  }
+  // Soft-steer chat follow-ups while a Cursor turn / build is in progress
+  if (midTurn && !isScopeConfirmPhrase(trimmed)) {
+    const steered = enqueueFollowUpMessage(projectId, trimmed);
+    // Recovery: persisted queue + zombie running status with no live turn → try drain
+    if (!hasActiveCursorTurn(projectId)) {
+      void drainSteerIfNeeded(projectId);
+    }
+    return steered;
+  }
 
   // Clarify-in-chat: customize or confirm — no modal
   if (project.status === "awaiting_confirm") {
@@ -581,7 +813,10 @@ export function postMessage(projectId: string, text: string, idempotencyKey?: st
         throw Object.assign(new Error(slot.reason), { code: "concurrency_limited" });
       }
       try {
-        const confirmed = confirmRun(projectId, { onImplementDone: slot.release });
+        const confirmed = confirmRun(projectId, {
+          onImplementDone: slot.release,
+          actorId: actorFromLastRequest(),
+        });
         return {
           messageId: userMessageId,
           intent: "idea" as const,
@@ -651,12 +886,7 @@ export function postMessage(projectId: string, text: string, idempotencyKey?: st
     return applyIntentDecision(projectId, trimmed, fast, pendingAmbiguous, idempotencyKey);
   }
 
-  const active = loadDb().runs.find(
-    (r) => r.project_id === projectId && ["queued", "running"].includes(r.status)
-  );
-  if (active) {
-    throw Object.assign(new Error("A run is already in progress"), { code: "busy" });
-  }
+  // Running / active turn already handled above via soft-steer enqueue
 
   // Default: instant semantic classify. Cursor is reserved for clarify/implement —
   // spawning agent here made the first message hang on "1 step" with almost no UI stream.
@@ -780,6 +1010,8 @@ async function runIntentClassify(
 ) {
   const project = getProject(projectId);
   if (!project) return;
+  const intentToken = beginCursorTurn(projectId, "intent");
+  if (!intentToken) return;
 
   const intentPath = path.join(project.workspace_path, "intent.json");
   let intent: IdeaIntentResult | null = null;
@@ -788,7 +1020,9 @@ async function runIntentClassify(
   let dirty = false;
   let flushTimer: ReturnType<typeof setTimeout> | null = null;
   let finished = false;
+  let startIdea = false;
 
+  try {
   const flushProgress = () => {
     if (finished || !dirty) return;
     dirty = false;
@@ -904,6 +1138,15 @@ async function runIntentClassify(
     : findPendingAmbiguousMessage(projectId);
 
   if (intent.result === "idea") {
+    startIdea = true;
+  } else if (intent.result === "ambiguous" || intent.result === "non_idea") {
+    // Progress message already carries the guide; keep pendingAmbiguous linkage on user msg
+    void pendingAmbiguous;
+  }
+  } finally {
+    endCursorTurn(projectId, intentToken);
+  }
+  if (startIdea) {
     try {
       beginIdeaRun(projectId, intentInput.text.trim(), userMessageId, idempotencyKey);
     } catch (e) {
@@ -911,10 +1154,10 @@ async function runIntentClassify(
         type: "intent",
         result: "error",
       });
+      void drainSteerIfNeeded(projectId);
     }
-  } else if (intent.result === "ambiguous" || intent.result === "non_idea") {
-    // Progress message already carries the guide; keep pendingAmbiguous linkage on user msg
-    void pendingAmbiguous;
+  } else {
+    void drainSteerIfNeeded(projectId);
   }
 }
 
@@ -972,7 +1215,7 @@ function beginIdeaRun(
       const um = db.chat_messages.find((m) => m.id === userMessageId);
       if (um) um.run_id = um.run_id || undefined;
     });
-    const resumed = resumeImplement(projectId);
+    const resumed = resumeImplement(projectId, { actorId: actorFromLastRequest() });
     return {
       messageId: userMessageId,
       intent: "idea" as const,
@@ -992,11 +1235,13 @@ function beginIdeaRun(
     if (existing) {
       return { kind: "replay" as const, runId: existing.id, status: existing.status };
     }
+    expireStaleClaimsOn(db);
     const active = db.runs.find(
       (r) => r.project_id === projectId && ["queued", "running", "awaiting_confirm"].includes(r.status)
     );
     const revising = active?.status === "awaiting_confirm";
     if (revising && active) {
+      invalidateClaimOn(db, projectId, "superseded_by_revise");
       active.status = "cancelled";
       active.finished_at = now();
       active.error_summary = "superseded_by_revise";
@@ -1169,7 +1414,20 @@ async function runClarifyFollowUp(
 ) {
   const project = getProject(projectId);
   if (!project || project.status !== "awaiting_confirm") return;
+  const followToken = beginCursorTurn(projectId, "clarify_followup", { runId: runId || null });
+  if (!followToken) {
+    // Race: another turn won — ensure this note is queued for drain
+    enqueueSteer({
+      projectId,
+      messageId: progressMsgId,
+      text: userNote,
+      boundRunId: runId || null,
+      boundTurnKind: "clarify_followup",
+    });
+    return;
+  }
 
+  try {
   const idea = ideaBaseFromProject(project);
   const replyPath = path.join(project.workspace_path, "clarify-reply.json");
   const steps: { text: string }[] = [];
@@ -1275,13 +1533,20 @@ async function runClarifyFollowUp(
     },
   });
   publish(projectId, "message", { id: progressMsgId, stage: "clarify_followup_done" });
+  } finally {
+    const cancelled = isRunCancelled(runId) || getProject(projectId)?.status !== "awaiting_confirm";
+    finishCursorTurn(projectId, followToken, { cancelled, runId: runId || null });
+  }
 }
 
 async function runClarifyPass(projectId: string, runId: string, idea: string, progressMsgId: string) {
   if (isRunCancelled(runId)) return;
   const project = getProject(projectId);
   if (!project || project.status !== "awaiting_confirm") return;
+  const clarifyToken = beginCursorTurn(projectId, "clarify", { runId });
+  if (!clarifyToken) return;
 
+  try {
   const clarifyPath = path.join(project.workspace_path, "clarify.json");
   let message = "";
   let draftBuild: string[] | undefined;
@@ -1428,6 +1693,10 @@ async function runClarifyPass(projectId: string, runId: string, idea: string, pr
   });
   publish(projectId, "run_status", { runId, status: "awaiting_confirm", stage: "clarify" });
   publish(projectId, "message", { id: progressMsgId, runId, stage: "clarify_done", body: message });
+  } finally {
+    const cancelled = isRunCancelled(runId);
+    finishCursorTurn(projectId, clarifyToken, { cancelled, runId });
+  }
 }
 
 function startDecomposeRun(
@@ -1441,6 +1710,7 @@ function startDecomposeRun(
     `${trigger}:${createHash("sha256").update(`${projectId}|${idea}|${trigger}`).digest("hex").slice(0, 24)}`;
 
   const claimed = withDb((db) => {
+    expireStaleClaimsOn(db);
     const existing = db.runs.find((r) => r.project_id === projectId && r.idempotency_key === key);
     if (existing) return { kind: "replay" as const, runId: existing.id };
     const active = db.runs.find(
@@ -1474,6 +1744,7 @@ function startDecomposeRun(
 /** Close confirm gate so the visitor can edit the idea (US1 revise). */
 export function reviseAwaitingConfirm(projectId: string) {
   const result = withDb((db) => {
+    invalidateClaimOn(db, projectId, "revised");
     const run = [...db.runs]
       .filter((r) => r.project_id === projectId && r.status === "awaiting_confirm")
       .sort((a, b) => b.created_at.localeCompare(a.created_at))[0];
@@ -1489,49 +1760,65 @@ export function reviseAwaitingConfirm(projectId: string) {
     return { ok: true as const, runId: run.id };
   });
   if (result.ok) {
+    discardSteerForRun(projectId, result.runId);
+    abortProjectDrain(projectId);
     insertMessage(projectId, "system", "已退回修正。請再說明構想或調整範圍後送出。");
     publish(projectId, "run_status", { runId: result.runId, status: "cancelled", reason: "revised" });
   }
   return result;
 }
 
-/** In-process single-flight for confirm → implement */
-const confirmLocks = new Set<string>();
-
-export function confirmRun(projectId: string, opts?: { onImplementDone?: () => void }) {
-  if (confirmLocks.has(projectId)) {
-    throw Object.assign(new Error("Confirm already in progress"), { code: "busy" });
-  }
-  confirmLocks.add(projectId);
-  try {
-    const runId = withDb((db) => {
-      const run = [...db.runs]
-        .filter((r) => r.project_id === projectId && r.status === "awaiting_confirm")
-        .sort((a, b) => b.created_at.localeCompare(a.created_at))[0];
-      if (!run) return null;
-      // CAS: only transition awaiting_confirm → running once
-      if (run.status !== "awaiting_confirm") return null;
-      run.status = "running";
-      run.current_stage = "implement";
-      const p = db.projects.find((x) => x.id === projectId);
-      if (p) {
-        p.status = "running";
-        p.updated_at = now();
+export function confirmRun(
+  projectId: string,
+  opts?: { onImplementDone?: () => void; actorId?: string | null }
+) {
+  const owner = (opts?.actorId || "").trim() || "anonymous";
+  const claimed = withDb((db) => {
+    expireStaleClaimsOn(db);
+    if (hasActiveImplementClaimOn(db, projectId)) {
+      rejectBusyOn(db, projectId);
+      return { kind: "busy" as const };
+    }
+    const run = [...db.runs]
+      .filter((r) => r.project_id === projectId && r.status === "awaiting_confirm")
+      .sort((a, b) => b.created_at.localeCompare(a.created_at))[0];
+    if (!run || run.status !== "awaiting_confirm") {
+      const running = db.runs.find(
+        (r) => r.project_id === projectId && ["running", "queued"].includes(r.status)
+      );
+      if (running) {
+        rejectBusyOn(db, projectId, running.id);
+        return { kind: "busy" as const };
       }
-      return run.id;
-    });
-    if (!runId) throw new Error("no_awaiting_confirm");
+      return { kind: "missing" as const };
+    }
 
-    publish(projectId, "run_status", { runId, status: "running", stage: "implement" });
-    void implementWithCursor(projectId, runId).finally(() => {
-      confirmLocks.delete(projectId);
-      opts?.onImplementDone?.();
-    });
-    return { runId };
-  } catch (e) {
-    confirmLocks.delete(projectId);
-    throw e;
+    const claim = claimImplementOn(db, projectId, run.id, owner);
+    if (!claim.ok) return { kind: "busy" as const };
+
+    run.status = "running";
+    run.current_stage = "implement";
+    const p = db.projects.find((x) => x.id === projectId);
+    if (p) {
+      p.status = "running";
+      p.updated_at = now();
+    }
+    return { kind: "ok" as const, runId: run.id, workItemId: claim.workItemId, fence: claim.fence };
+  });
+
+  if (claimed.kind === "missing") throw new Error("no_awaiting_confirm");
+  if (claimed.kind === "busy") {
+    throw Object.assign(new Error("建置已在進行"), { code: "busy" });
   }
+
+  publish(projectId, "run_status", { runId: claimed.runId, status: "running", stage: "implement" });
+  void implementWithCursor(projectId, claimed.runId, {
+    workItemId: claimed.workItemId,
+    fence: claimed.fence,
+  }).finally(() => {
+    opts?.onImplementDone?.();
+  });
+  return { runId: claimed.runId };
 }
 
 function isRunCancelled(runId: string): boolean {
@@ -1539,10 +1826,40 @@ function isRunCancelled(runId: string): boolean {
   return run?.status === "cancelled";
 }
 
-async function implementWithCursor(projectId: string, runId: string) {
+async function implementWithCursor(
+  projectId: string,
+  runId: string,
+  claim?: { workItemId: string; fence: number }
+) {
   const project = getProject(projectId)!;
   const ac = new AbortController();
   runAbortControllers.set(runId, ac);
+  const implementToken = beginCursorTurn(projectId, "implement", { runId });
+  if (!implementToken) {
+    runAbortControllers.delete(runId);
+    throw Object.assign(new Error("建置已在進行"), { code: "busy" });
+  }
+  const workItemId = claim?.workItemId;
+  const fence = claim?.fence;
+
+  const fenceOk = () =>
+    workItemId != null && fence != null ? fenceStillValid(workItemId, fence) : !isRunCancelled(runId);
+
+  const commitTerminal = (
+    mutate: (db: ReturnType<typeof loadDb>) => void,
+    completeStatus: "done" | "failed" | "cancelled"
+  ): boolean => {
+    if (workItemId == null || fence == null) {
+      withDb(mutate);
+      return !isRunCancelled(runId);
+    }
+    return withDb((db) => {
+      if (!assertFenceOn(db, workItemId, fence)) return false;
+      mutate(db);
+      completeClaimOn(db, workItemId, fence, completeStatus);
+      return true;
+    });
+  };
 
   const readiness = getAssetPipelineReadiness();
   insertMessage(projectId, "alex", "開始實現。我會寫入程式。", { assetPipeline: readiness }, runId);
@@ -1635,7 +1952,15 @@ async function implementWithCursor(projectId: string, runId: string) {
       return true;
     };
 
-    // Write frontend first so live preview can appear ASAP
+    // HTML prototype first so Preview has content before Vite dist
+    const protoHtml = mockPreviewPrototypeHtml(project);
+    if (!(await writeRel("preview.html", protoHtml))) {
+      return { ok: false as const, errorClass: "unknown" as const, message: "cancelled", retryable: false };
+    }
+    onEvent({ type: "log", line: "HTML prototype 已寫入，Preview 可先展示…" });
+    await sleep(200, signal);
+
+    // Then frontend so live Vite preview can take over
     for (const [rel, content] of frontendEntries) {
       if (!(await writeRel(rel, content))) {
         return { ok: false as const, errorClass: "unknown" as const, message: "cancelled", retryable: false };
@@ -1656,35 +1981,25 @@ async function implementWithCursor(projectId: string, runId: string) {
       return { ok: false as const, errorClass: "unknown" as const, message: "cancelled", retryable: false };
     }
 
-    const heroPath = assertInsideWorkspace(
-      project.workspace_path,
-      path.join(project.workspace_path, "assets", "hero.png")
-    );
-    const heroPrompt = `Product visual for: ${project.idea.slice(0, 100)}, clean modern photo, soft light`;
-    onEvent({ type: "log", line: "補上視覺素材…" });
-    const useHiggsfield = !config.mockHf && readiness.ready && config.assetProvider === "higgsfield";
-    const gen = useHiggsfield
-      ? await generateHiggsfieldImage({
-          prompt: heroPrompt,
-          outPath: heroPath,
-          model: config.higgsfieldModel,
-          quality: config.higgsfieldQuality,
-          aspectRatio: config.higgsfieldAspect,
-        })
-      : await generateImage({
-          prompt: heroPrompt,
-          outPath: heroPath,
-          model: config.hfImageModel,
-          token: config.hfToken,
-          mock: true,
-        });
-    if (gen.ok) {
-      const source = gen.mock ? "system" : useHiggsfield ? "higgsfield" : "huggingface";
-      registerAsset(projectId, "hero.png", "image", source, heroPath, "hero visual", gen.mock);
-      onEvent({ type: "log", line: "視覺素材就緒" });
-    } else {
-      onEvent({ type: "log", line: "視覺素材略過，改由程式／網搜補" });
+    onEvent({ type: "log", line: "補上視覺素材（網路／程式）…" });
+    const media = await materializeMediaPlan(project.workspace_path, project.idea, {
+      onLog: (line) => onEvent({ type: "log", line }),
+    });
+    for (const f of media.files) {
+      registerAsset(
+        projectId,
+        f.filename,
+        f.mediaType,
+        f.source,
+        f.path,
+        f.filename,
+        f.source === "code"
+      );
     }
+    onEvent({
+      type: "log",
+      line: media.files.length ? "視覺素材就緒" : "視覺素材略過，改由程式／網搜補",
+    });
 
     onEvent({ type: "log", line: "npm install + build frontend…" });
     setPreviewData(projectId, buildPreviewSeed(project));
@@ -1693,7 +2008,7 @@ async function implementWithCursor(projectId: string, runId: string) {
     });
     if (!built.ok) {
       onEvent({ type: "log", line: `Vite build failed: ${built.message}` });
-      writePreviewHtml(getProject(projectId)!);
+      writePreviewHtmlIfMissing(getProject(projectId)!);
       return {
         ok: false as const,
         errorClass: "unknown" as const,
@@ -1712,6 +2027,8 @@ async function implementWithCursor(projectId: string, runId: string) {
 
   const onEvent = (e: RunnerEvent) => {
     if (e.type === "attempt_started") {
+      if (workItemId != null && fence != null) renewLease(workItemId, fence, e.attemptNo);
+      if (!fenceOk()) return;
       withDb((db) => {
         db.attempts.push({
           id: ulid(),
@@ -1776,6 +2093,8 @@ async function implementWithCursor(projectId: string, runId: string) {
       });
       publish(projectId, "attempt", e);
     } else if (e.type === "heartbeat") {
+      if (workItemId != null && fence != null) renewLease(workItemId, fence);
+      if (!fenceOk()) return;
       withDb((db) => {
         for (const a of db.attempts) {
           if (a.run_id === runId && a.status === "running") a.heartbeat_at = e.at;
@@ -1783,30 +2102,29 @@ async function implementWithCursor(projectId: string, runId: string) {
       });
       publish(projectId, "attempt", e);
     } else {
+      if (!fenceOk()) return;
       publish(projectId, "activity", e);
     }
   };
 
-  // Optional cheap Higgsfield hero when ready; failures stay silent — Cursor covers visuals via web/code.
-  const heroPath = assertInsideWorkspace(
-    project.workspace_path,
-    path.join(project.workspace_path, "assets", "hero.png")
-  );
-  const heroExists = fs.existsSync(heroPath) && fs.statSync(heroPath).size > 2000;
-  const useHiggsfield = !config.mockHf && readiness.ready && config.assetProvider === "higgsfield";
-  if (useHiggsfield && !heroExists && !config.mockCursor) {
-    const gen = await generateHiggsfieldImage({
-      prompt: `Product visual for: ${project.idea.slice(0, 100)}, clean modern photo, soft light`,
-      outPath: heroPath,
-      model: config.higgsfieldModel,
-      quality: config.higgsfieldQuality,
-      aspectRatio: config.higgsfieldAspect,
-    });
-    if (gen.ok) {
-      registerAsset(projectId, "hero.png", "image", "higgsfield", heroPath, "hero visual", false);
-      pushStep("視覺素材就緒");
-    }
+  // Seed media from free web stock (or SVG/code fallback). No Higgsfield / HF image APIs.
+  pushStep("準備視覺素材（網路／程式）…");
+  flushProgress(true);
+  const seededMedia = await materializeMediaPlan(project.workspace_path, project.idea, {
+    onLog: (line) => pushStep(line.slice(0, 240)),
+  });
+  for (const f of seededMedia.files) {
+    registerAsset(
+      projectId,
+      f.filename,
+      f.mediaType,
+      f.source,
+      f.path,
+      f.filename,
+      f.source === "code"
+    );
   }
+  if (seededMedia.files.length) pushStep(`視覺素材 ${seededMedia.files.length} 件就緒`);
 
   const resuming = hasWorkspaceProduct(project.workspace_path);
   const taskPrompt = [
@@ -1816,17 +2134,18 @@ async function implementWithCursor(projectId: string, runId: string) {
     resuming
       ? `Keep existing files. Finish missing flows, fix build errors, wire API. Do NOT wipe or re-scaffold from zero.`
       : stackPolicyForPrompt(ideaBaseFromProject(project), collectClarifications(projectId)),
-    `Required deliverables:`,
-    `1) frontend/ — Vite + React + TypeScript product UI matching the idea end-to-end (forms, lists, game loop, checkout, etc.).`,
+    `Required deliverables (in this order, same session):`,
+    `0) FIRST — write root preview.html immediately: a self-contained interactive HTML prototype matching THIS idea (inline CSS/JS OK; may use assets/). Relay Preview shows this until frontend/dist exists. This is interim only — not the final product.`,
+    `1) Then frontend/ — Vite + React + TypeScript product UI matching the idea end-to-end (forms, lists, game loop, checkout, etc.).`,
     `2) backend/ — Node.js + Express API with real persistence (file/SQLite ok for MVP). UI must call this API for create/read of core data — not localStorage-only.`,
-          `3) cd frontend && npm install && npm run build must succeed (Relay Preview serves frontend/dist).`,
-          `4) cd backend && npm install && npm start must succeed; document PORT (default 8787).`,
-          `5) Keep scope.md in sync. Do NOT ship static HTML shells or preview.html as the product.`,
-          `6) Domain logic must match THIS idea — replace scaffold stubs with real flows.`,
-          `7) Frontend API base: if window path is /api/projects/:id/app/*, use /api/projects/:id/backend (Relay HTTPS proxy). Do NOT hardcode http://127.0.0.1:8787 in production builds — mixed content blanks Preview.`,
-          `Visuals: reuse assets/ if present; otherwise fetch free web media (save under assets/) OR invent CSS/SVG/canvas animation in code. Prefer cheap/small. Never complain about image providers in the product or chat.`,
-          `Session: this project is bound to one Cursor chat — continue that thread when possible. Context files: .relay/chat-history.md and .relay/context.md.`,
-        ].join("\n");
+    `3) cd frontend && npm install && npm run build must succeed (Relay Preview prefers frontend/dist over preview.html).`,
+    `4) cd backend && npm install && npm start must succeed. Listen on process.env.PORT (Relay allocates a per-project port and proxies /api/projects/:id/backend). Do NOT hardcode 8787.`,
+    `5) Keep scope.md in sync.`,
+    `6) Domain logic must match THIS idea — replace scaffold stubs with real flows.`,
+    `7) Frontend API base: if window path is /api/projects/:id/app/*, use /api/projects/:id/backend (Relay HTTPS proxy). Do NOT hardcode http://127.0.0.1:8787 in production builds — mixed content blanks Preview.`,
+    mediaPlanPromptBlock(seededMedia.plan, seededMedia.files),
+    `Session: this project is bound to one Cursor chat — continue that thread when possible. Context files: .relay/chat-history.md and .relay/context.md.`,
+  ].join("\n");
 
   let chatIdForRun: string | null = null;
   try {
@@ -1865,32 +2184,53 @@ async function implementWithCursor(projectId: string, runId: string) {
       finalizeLiveImplementMessages(projectId, runId, { stage: "cancelled" });
       insertMessage(projectId, "system", "已取消執行。先前可用預覽已保留（若有）。", undefined, runId);
       publish(projectId, "run_status", { runId, status: "cancelled" });
+      if (workItemId != null && fence != null) {
+        withDb((db) => {
+          if (assertFenceOn(db, workItemId, fence)) completeClaimOn(db, workItemId, fence, "cancelled");
+        });
+      }
+      return;
+    }
+    if (!fenceOk()) {
+      if (workItemId != null && fence != null) assertFenceOrReject(workItemId, fence);
+      finalizeLiveImplementMessages(projectId, runId, { stage: "superseded" });
       return;
     }
 
     if (result.ok) {
-      if (isRunCancelled(runId)) return;
+      if (workItemId != null && fence != null && !assertFenceOrReject(workItemId, fence)) return;
       // Keep run=running until Vite build + project ready (avoid project/run status desync)
       withDb((db) => {
+        if (workItemId != null && fence != null && !assertFenceOn(db, workItemId, fence)) return;
         const r = db.runs.find((x) => x.id === runId);
         if (!r || r.status === "cancelled") return;
         r.current_stage = "polish";
       });
+      if (!fenceOk()) {
+        if (workItemId != null && fence != null) assertFenceOrReject(workItemId, fence);
+        return;
+      }
       publish(projectId, "run_status", { runId, status: "running", stage: "polish" });
       // After Cursor success, register any assets/ files (A7)
       const proj = getProject(projectId)!;
       const assetsDir = path.join(proj.workspace_path, "assets");
       if (fs.existsSync(assetsDir)) {
         for (const name of fs.readdirSync(assetsDir)) {
-          if (!/\.(png|jpe?g|gif|webp)$/i.test(name)) continue;
+          if (!/\.(png|jpe?g|gif|webp|svg|mp4|webm)$/i.test(name)) continue;
+          if (name === "MEDIA_PLAN.json") continue;
           const full = path.join(assetsDir, name);
           const st = fs.statSync(full);
           const likelyMock = st.size < 200;
+          const mediaType = /\.(mp4|webm)$/i.test(name)
+            ? "video"
+            : /\.svg$/i.test(name)
+              ? "image"
+              : "image";
           registerAsset(
             projectId,
             name,
-            "image",
-            likelyMock ? "system" : readiness.ready ? "higgsfield" : "cursor",
+            mediaType,
+            likelyMock ? "system" : "web",
             full,
             "workspace asset",
             likelyMock
@@ -1903,13 +2243,17 @@ async function implementWithCursor(projectId: string, runId: string) {
       const built = await buildFrontendApp(proj.workspace_path, {
         onLog: (line) => pushStep(line.slice(0, 240)),
       });
+      // Preview readiness is a protected visible result — assert fence before publish.
+      if (workItemId != null && fence != null && !assertFenceOrReject(workItemId, fence)) return;
       if (!built.ok) {
         setPreviewData(projectId, buildPreviewSeed(proj));
-        writePreviewHtml(getProject(projectId)!);
+        const wroteFallback = writePreviewHtmlIfMissing(getProject(projectId)!);
         insertMessage(
           projectId,
           "system",
-          `Vite build 失敗（${built.message}），已退回 HTML 預覽殼。請檢查 frontend/ 後重試。`,
+          wroteFallback
+            ? `Vite build 失敗（${built.message}），已寫入後備 HTML 預覽殼。請檢查 frontend/ 後重試。`
+            : `Vite build 失敗（${built.message}），仍以既有 preview.html 原型展示。請檢查 frontend/ 後重試。`,
           { type: "build", status: "failed", logTail: built.log.slice(-2000) },
           runId
         );
@@ -1917,15 +2261,23 @@ async function implementWithCursor(projectId: string, runId: string) {
         setPreviewData(projectId, buildPreviewSeed(proj));
         pushStep("frontend/dist 就緒");
       }
-      if (isRunCancelled(runId)) return;
-      withDb((db) => {
+      if (!fenceOk()) {
+        if (workItemId != null && fence != null) assertFenceOrReject(workItemId, fence);
+        return;
+      }
+      const accepted = commitTerminal((db) => {
         const r = db.runs.find((x) => x.id === runId);
         if (!r || r.status === "cancelled") return;
         r.status = "succeeded";
         r.current_stage = "done";
         r.finished_at = now();
-      });
-      updateProject(projectId, { status: "ready" });
+        const p = db.projects.find((x) => x.id === projectId);
+        if (p) {
+          p.status = "ready";
+          p.updated_at = now();
+        }
+      }, "done");
+      if (!accepted) return;
       if (flushTimer) {
         clearTimeout(flushTimer);
         flushTimer = null;
@@ -1969,15 +2321,20 @@ async function implementWithCursor(projectId: string, runId: string) {
       publish(projectId, "run_status", { runId, status: "succeeded", stage: "done" });
       publish(projectId, "preview", { rev: Date.now() });
     } else {
-      withDb((db) => {
+      if (!fenceOk()) return;
+      const accepted = commitTerminal((db) => {
         const r = db.runs.find((x) => x.id === runId);
         if (!r || r.status === "cancelled") return;
         r.status = "failed";
         r.error_summary = result.message;
         r.finished_at = now();
-      });
-      if (isRunCancelled(runId)) return;
-      updateProject(projectId, { status: "failed" });
+        const p = db.projects.find((x) => x.id === projectId);
+        if (p) {
+          p.status = "failed";
+          p.updated_at = now();
+        }
+      }, "failed");
+      if (!accepted) return;
       finalizeLiveImplementMessages(projectId, runId, {
         stage: "failed",
         body: `實作未完成：${result.message}`,
@@ -1995,16 +2352,21 @@ async function implementWithCursor(projectId: string, runId: string) {
       publish(projectId, "run_status", { runId, status: "failed", error: result.message });
     }
   } catch (e) {
-    if (isRunCancelled(runId)) return;
+    if (isRunCancelled(runId) || !fenceOk()) return;
     const message = e instanceof Error ? e.message : String(e);
-    withDb((db) => {
+    const accepted = commitTerminal((db) => {
       const r = db.runs.find((x) => x.id === runId);
       if (!r || r.status === "cancelled") return;
       r.status = "failed";
       r.error_summary = message;
       r.finished_at = now();
-    });
-    updateProject(projectId, { status: "failed" });
+      const p = db.projects.find((x) => x.id === projectId);
+      if (p) {
+        p.status = "failed";
+        p.updated_at = now();
+      }
+    }, "failed");
+    if (!accepted) return;
     finalizeLiveImplementMessages(projectId, runId, {
       stage: "failed",
       body: `實作未完成：${message}`,
@@ -2023,6 +2385,13 @@ async function implementWithCursor(projectId: string, runId: string) {
   } finally {
     livePreview.stop();
     runAbortControllers.delete(runId);
+    const cancelled = isRunCancelled(runId) || ac.signal.aborted;
+    const failed = getProject(projectId)?.status === "failed";
+    finishCursorTurn(projectId, implementToken, {
+      cancelled,
+      skipDrain: failed && !cancelled,
+      runId,
+    });
   }
 }
 
@@ -2056,15 +2425,7 @@ function registerAsset(
 type PreviewKind = "ecommerce" | "landing" | "portfolio" | "booking" | "todo" | "game" | "app";
 
 function detectPreviewKind(idea: string): PreviewKind {
-  const t = (idea || "").toLowerCase();
-  if (/電商|商品|購物|store|shop|ecommerce|cart/.test(t)) return "ecommerce";
-  if (/landing|落地|宣傳|cta|行銷頁/.test(t)) return "landing";
-  if (/作品集|portfolio|履歷/.test(t)) return "portfolio";
-  if (/預約|訂位|booking|contact form/.test(t) && !/遊戲|game/.test(t)) return "booking";
-  if (/表單/.test(t) && !/遊戲|game|投籃|打球/.test(t)) return "booking";
-  if (/待辦|todo|任務列表|checklist/.test(t)) return "todo";
-  if (/遊戲|小遊戲|game|play|投籃|籃球|射擊|跑酷|puzzle|打磚|消消|飛機/.test(t)) return "game";
-  return "app";
+  return detectMediaKind(idea);
 }
 
 function productTitle(project: Project): string {
@@ -2072,20 +2433,56 @@ function productTitle(project: Project): string {
   return base.replace(/\n/g, " ").replace(/^幫我做(一個|個)?/, "").trim().slice(0, 40) || project.title || "App";
 }
 
+function assetFileUrl(project: Project, filename: string) {
+  return `/api/projects/${project.id}/assets/file?name=${encodeURIComponent(filename)}&share=${encodeURIComponent(project.share_token)}`;
+}
+
+function pickHeroFilename(project: Project): string {
+  const assetsDir = path.join(project.workspace_path, "assets");
+  const prefer = ["hero.jpg", "hero.png", "hero.svg", "hero.mp4"];
+  for (const name of prefer) {
+    const full = path.join(assetsDir, name);
+    if (fs.existsSync(full) && fs.statSync(full).size > 64) return name;
+  }
+  if (fs.existsSync(assetsDir)) {
+    const first = fs
+      .readdirSync(assetsDir)
+      .find((n) => /\.(png|jpe?g|gif|webp|svg)$/i.test(n) && n !== "MEDIA_PLAN.json");
+    if (first) return first;
+  }
+  return "hero.jpg";
+}
+
+function listAssetNames(project: Project, re: RegExp): string[] {
+  const assetsDir = path.join(project.workspace_path, "assets");
+  if (!fs.existsSync(assetsDir)) return [];
+  return fs
+    .readdirSync(assetsDir)
+    .filter((n) => re.test(n))
+    .sort();
+}
+
 function buildPreviewSeed(project: Project) {
   const kind = detectPreviewKind(project.idea || project.title);
   const title = productTitle(project);
-  // share token in query so opaque iframe <img> can load without cookies
-  const hero = `/api/projects/${project.id}/assets/file?name=hero.png&share=${encodeURIComponent(project.share_token)}`;
+  const heroName = pickHeroFilename(project);
+  const hero = assetFileUrl(project, heroName);
   if (kind === "ecommerce") {
+    const products = listAssetNames(project, /^product-\d+\.(jpe?g|png|svg|webp)$/i).map((filename, i) => ({
+      id: String(i + 1),
+      name: i === 0 ? title.slice(0, 24) || "主打商品" : `款式 ${i + 1}`,
+      price: 1290 + i * 200,
+      image: assetFileUrl(project, filename),
+      inCart: false,
+    }));
     return {
       kind,
       title,
       hero,
-      products: [
-        { id: "1", name: "亞麻襯衫", price: 1280, inCart: false },
-        { id: "2", name: "帆布托特包", price: 890, inCart: false },
-      ],
+      products:
+        products.length > 0
+          ? products
+          : [{ id: "1", name: title.slice(0, 24) || "主打商品", price: 1290, image: hero, inCart: false }],
       cart: [] as string[],
     };
   }
@@ -2093,14 +2490,23 @@ function buildPreviewSeed(project: Project) {
     return { kind, title, hero, email: "", joined: false };
   }
   if (kind === "portfolio") {
+    const works = listAssetNames(project, /^work-\d+\.(jpe?g|png|svg|webp)$/i).map((filename, i) => ({
+      id: String(i + 1),
+      name: `作品 ${i + 1}`,
+      note: "2025",
+      thumb: assetFileUrl(project, filename),
+    }));
     return {
       kind,
       title,
       hero,
-      works: [
-        { id: "1", name: "品牌重塑", note: "2025" },
-        { id: "2", name: "活動主視覺", note: "2024" },
-      ],
+      works:
+        works.length > 0
+          ? works
+          : [
+              { id: "1", name: "作品 1", note: "2025", thumb: hero },
+              { id: "2", name: "作品 2", note: "2024", thumb: hero },
+            ],
     };
   }
   if (kind === "booking") {
@@ -2138,6 +2544,10 @@ function buildPreviewSeed(project: Project) {
   };
 }
 
+function hasRootPreviewHtml(workspacePath: string): boolean {
+  return fs.existsSync(path.join(workspacePath, "preview.html"));
+}
+
 function writePreviewHtml(project: Project) {
   const kind = detectPreviewKind(project.idea || "");
   const html =
@@ -2157,26 +2567,62 @@ function writePreviewHtml(project: Project) {
   fs.writeFileSync(path.join(project.workspace_path, "preview.html"), html);
 }
 
-/** Heal mismatched HTML shells only when no Vite dist / React app exists. */
+/** Only write Relay kind shell when Cursor/mock never left a prototype. */
+function writePreviewHtmlIfMissing(project: Project): boolean {
+  if (hasRootPreviewHtml(project.workspace_path)) return false;
+  writePreviewHtml(project);
+  return true;
+}
+
+/** Mock / early path: idea-titled self-contained HTML prototype. */
+function mockPreviewPrototypeHtml(project: Project): string {
+  const title = escapeHtml(project.title || "Preview");
+  const idea = escapeHtml(project.idea || project.title || "");
+  return `<!doctype html>
+<html lang="zh-Hant"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>${title}</title>
+<style>
+body{font-family:ui-sans-serif,system-ui,sans-serif;margin:0;background:#fafafa;color:#111}
+header{padding:28px 20px 12px;border-bottom:1px solid #e5e5e5;background:#fff}
+h1{font-size:22px;margin:0 0 8px;letter-spacing:-0.02em}
+p{margin:0;color:#525252;font-size:14px;line-height:1.5;max-width:40rem}
+main{padding:20px;display:grid;gap:12px}
+.card{background:#fff;border:1px solid #e5e5e5;border-radius:12px;padding:16px}
+.card h2{font-size:14px;margin:0 0 8px}
+.card p{font-size:13px}
+.btn{display:inline-block;margin-top:12px;padding:8px 14px;border-radius:8px;border:1px solid #171717;background:#171717;color:#fff;font-size:13px;cursor:pointer}
+.note{font-size:12px;color:#a3a3a3;margin-top:8px}
+</style></head><body>
+<header><h1>${title}</h1><p>${idea}</p></header>
+<main>
+  <div class="card">
+    <h2>HTML prototype</h2>
+    <p>這是依構想先寫的可預覽原型。正式 Vite + React 產品建置完成後，Preview 會自動切換。</p>
+    <button type="button" class="btn" id="ping">試一下互動</button>
+    <p class="note" id="out"></p>
+  </div>
+</main>
+<script>
+document.getElementById("ping")?.addEventListener("click",()=>{
+  const el=document.getElementById("out");
+  if(el) el.textContent="原型互動 OK · "+new Date().toLocaleTimeString();
+});
+</script>
+</body></html>`;
+}
+
+/**
+ * Ensure a preview.html exists when there is no Vite dist / React app yet.
+ * Never overwrite an existing Cursor/mock prototype.
+ */
 export function ensurePreviewMatchesIdea(projectId: string) {
   const project = getProject(projectId);
   if (!project) return;
   if (hasFrontendDist(project.workspace_path)) return;
   if (fs.existsSync(path.join(project.workspace_path, "frontend", "src", "App.tsx"))) return;
-  const expected = detectPreviewKind(project.idea || project.title || "");
-  let currentKind = "";
-  try {
-    const row = loadDb().preview_app_data.find((p) => p.project_id === projectId);
-    if (row) currentKind = String(JSON.parse(row.payload_json)?.kind || "");
-  } catch {
-    currentKind = "";
-  }
-  const previewPath = path.join(project.workspace_path, "preview.html");
-  const missing = !fs.existsSync(previewPath);
-  if (missing || currentKind !== expected) {
-    setPreviewData(projectId, buildPreviewSeed(project));
-    writePreviewHtml(getProject(projectId)!);
-  }
+  if (hasRootPreviewHtml(project.workspace_path)) return;
+  setPreviewData(projectId, buildPreviewSeed(project));
+  writePreviewHtml(getProject(projectId)!);
 }
 
 function sharedPreviewCss() {
@@ -2557,6 +3003,8 @@ export function preferredCodeFile(projectId: string): string {
   for (const p of prefer) {
     if (files.includes(p)) return p;
   }
+  // Prefer HTML prototype when React sources are not written yet
+  if (files.includes("preview.html")) return "preview.html";
   const src = files.find((f) => f.startsWith("frontend/src/"));
   return src || files[0] || "frontend/src/App.tsx";
 }
@@ -2572,17 +3020,11 @@ export function writeFileSafe(projectId: string, rel: string, content: string) {
   const project = getProject(projectId);
   if (!project) throw new Error("not_found");
   const normalized = rel.replace(/\\/g, "/").replace(/^\/+/, "");
-  // Root preview.html is legacy fallback only — prefer editing React sources
-  if (/^preview\.html$/i.test(normalized)) {
-    throw Object.assign(new Error("Edit frontend/src (React) instead of root preview.html"), {
-      code: "forbidden",
-    });
-  }
   const target = assertInsideWorkspace(project.workspace_path, path.join(project.workspace_path, normalized));
   fs.mkdirSync(path.dirname(target), { recursive: true });
   fs.writeFileSync(target, content);
 
-  // Legacy HTML shell sync only
+  // Keep root preview.html in sync when editing frontend/preview.html
   if (/^frontend\/preview\.html$/i.test(normalized)) {
     fs.copyFileSync(target, path.join(project.workspace_path, "preview.html"));
   }
@@ -2593,6 +3035,8 @@ export function writeFileSafe(projectId: string, rel: string, content: string) {
 export function cancelRun(projectId: string) {
   const keepReady = hasSuccessfulPreview(projectId);
   const result = withDb((db) => {
+    expireStaleClaimsOn(db);
+    invalidateClaimOn(db, projectId, "cancel");
     const run = [...db.runs]
       .filter((r) => r.project_id === projectId && ["running", "awaiting_confirm", "queued"].includes(r.status))
       .sort((a, b) => b.created_at.localeCompare(a.created_at))[0];
@@ -2613,29 +3057,45 @@ export function cancelRun(projectId: string) {
     return { ok: true as const, runId: run.id };
   });
   if (result.ok) {
+    discardSteerForRun(projectId, result.runId);
+    abortProjectDrain(projectId);
     runAbortControllers.get(result.runId)?.abort();
     runAbortControllers.delete(result.runId);
     finalizeLiveImplementMessages(projectId, result.runId, { stage: "cancelled" });
     insertMessage(projectId, "system", "已取消執行。");
     publish(projectId, "run_status", { runId: result.runId, status: "cancelled" });
+    // Do not endCursorTurn here — owning turn's finally finishes with its token (C-01)
   }
   return result;
 }
 
 /** Resume implement from existing workspace — skip Mike clarify restart. */
-export function resumeImplement(projectId: string, opts?: { onImplementDone?: () => void }) {
+export function resumeImplement(
+  projectId: string,
+  opts?: { onImplementDone?: () => void; actorId?: string | null }
+) {
   const project = getProject(projectId);
   if (!project?.idea) throw new Error("no_idea");
-  if (confirmLocks.has(projectId)) {
-    throw Object.assign(new Error("Confirm already in progress"), { code: "busy" });
-  }
+  const owner = (opts?.actorId || "").trim() || "anonymous";
 
-  const runId = withDb((db) => {
+  type ResumeClaim =
+    | { kind: "busy" }
+    | { kind: "ok"; runId: string; workItemId: string; fence: number; oldRunIds: string[] };
+
+  const claimed: ResumeClaim = withDb((db) => {
+    expireStaleClaimsOn(db);
+    if (hasActiveImplementClaimOn(db, projectId)) {
+      rejectBusyOn(db, projectId);
+      return { kind: "busy" };
+    }
+    invalidateClaimOn(db, projectId, "resume");
+    const oldRunIds: string[] = [];
     for (const r of db.runs) {
       if (
         r.project_id === projectId &&
         ["queued", "running", "awaiting_confirm"].includes(r.status)
       ) {
+        oldRunIds.push(r.id);
         r.status = "cancelled";
         r.finished_at = now();
         r.error_summary = "superseded_by_resume";
@@ -2651,72 +3111,87 @@ export function resumeImplement(projectId: string, opts?: { onImplementDone?: ()
       current_stage: "implement",
       created_at: now(),
     });
+    const claim = claimImplementOn(db, projectId, id, owner);
+    if (!claim.ok) return { kind: "busy" };
     const p = db.projects.find((x) => x.id === projectId);
     if (p) {
       p.status = "running";
       p.updated_at = now();
     }
-    return id;
+    return {
+      kind: "ok",
+      runId: id,
+      workItemId: claim.workItemId,
+      fence: claim.fence,
+      oldRunIds,
+    };
   });
 
-  confirmLocks.add(projectId);
-  insertMessage(
-    projectId,
-    "alex",
-    hasWorkspaceProduct(project.workspace_path)
-      ? "從現有程式碼接續建置（不會重頭對齊範圍）。"
-      : "重新開始建置。",
-    { type: "implement", stage: "resume" },
-    runId
-  );
+  if (claimed.kind !== "ok") {
+    throw Object.assign(new Error("建置已在進行"), { code: "busy" });
+  }
+
+  const { runId, workItemId, fence, oldRunIds } = claimed;
+  for (const oldId of oldRunIds) {
+    runAbortControllers.get(oldId)?.abort();
+    runAbortControllers.delete(oldId);
+  }
+
+  const resumeBody = hasWorkspaceProduct(project.workspace_path)
+    ? "從現有程式碼接續建置（不會重頭對齊範圍）。"
+    : "重新開始建置。";
+  insertMessage(projectId, "alex", resumeBody, { type: "implement", stage: "resume" }, runId);
   publish(projectId, "run_status", { runId, status: "running", stage: "implement" });
-  void implementWithCursor(projectId, runId).finally(() => {
-    confirmLocks.delete(projectId);
+  void implementWithCursor(projectId, runId, { workItemId, fence }).finally(() => {
     opts?.onImplementDone?.();
   });
   return { runId, resumed: true, awaitingConfirm: false };
 }
 
-export function retryFailed(projectId: string) {
+export function retryFailed(
+  projectId: string,
+  opts?: { onImplementDone?: () => void; actorId?: string | null }
+) {
+  expireStaleClaims();
   const project = getProject(projectId);
   if (!project?.idea) throw new Error("no_idea");
   // Partial build already in workspace → continue implement; don't re-open Mike clarify.
   if (hasWorkspaceProduct(project.workspace_path)) {
-    return resumeImplement(projectId);
+    return resumeImplement(projectId, opts);
   }
-  return startDecomposeRun(projectId, project.idea, "manual_retry", `retry:${ulid()}`);
+  const result = startDecomposeRun(projectId, project.idea, "manual_retry", `retry:${ulid()}`);
+  opts?.onImplementDone?.();
+  return result;
 }
 
 export async function generateAssetForProject(projectId: string, prompt: string, filename = "gen.png") {
   const project = getProject(projectId);
   if (!project) throw new Error("not_found");
-  const safeName = safeBasename(filename, `asset-${Date.now()}.png`);
+  const plan = buildMediaPlan(project.idea || prompt);
+  const preferred =
+    plan.slots.find((s) => s.mediaType === "image" && s.url)?.url ||
+    plan.slots.find((s) => s.url)?.url;
+  const ext = preferred && /\.mp4(\?|$)/i.test(preferred) ? ".mp4" : path.extname(filename) || ".jpg";
+  const safeName = safeBasename(
+    filename.replace(/\.[^.]+$/, ext),
+    `asset-${Date.now()}${ext}`
+  );
   const outPath = assertInsideWorkspace(
     project.workspace_path,
     path.join(project.workspace_path, "assets", safeName)
   );
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
-  const readiness = getAssetPipelineReadiness();
-  const useHiggsfield = !config.mockHf && readiness.ready && config.assetProvider === "higgsfield";
-  const gen = useHiggsfield
-    ? await generateHiggsfieldImage({
-        prompt,
-        outPath,
-        model: config.higgsfieldModel,
-        quality: config.higgsfieldQuality,
-        aspectRatio: /\bicon\b/i.test(safeName) ? "1:1" : config.higgsfieldAspect,
-      })
-    : await generateImage({
-        prompt,
-        outPath,
-        model: config.hfImageModel,
-        token: config.hfToken,
-        mock: config.mockHf || !readiness.ready || !config.hfToken,
-      });
-  if (!gen.ok) throw new Error(gen.message);
-  const source = gen.mock ? "system" : useHiggsfield ? "higgsfield" : "huggingface";
-  registerAsset(projectId, safeName, "image", source, outPath, prompt, gen.mock);
-  return listAssets(projectId).find((a) => a.filename === safeName);
+
+  const media = await materializeMediaPlan(project.workspace_path, project.idea || prompt);
+  const hit =
+    media.files.find((f) => f.filename === safeName) ||
+    media.files.find((f) => f.mediaType === "image") ||
+    media.files[0];
+  if (!hit) throw new Error("media_materialize_failed");
+  for (const f of media.files) {
+    registerAsset(projectId, f.filename, f.mediaType, f.source, f.path, prompt, f.source === "code");
+  }
+  return listAssets(projectId).find((a) => a.filename === hit.filename);
 }
 
 export function latestRun(projectId: string) {

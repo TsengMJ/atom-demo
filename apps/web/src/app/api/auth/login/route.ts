@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import {
+  assertAuthSecretConfigured,
   createSessionToken,
   isAuthEnabled,
   sessionCookieHeader,
@@ -7,6 +8,7 @@ import {
   verifyInviteCode,
   verifyPassword,
 } from "@/lib/auth";
+import { assertCsrf } from "@/lib/access";
 
 export const runtime = "nodejs";
 
@@ -14,6 +16,20 @@ export async function POST(req: Request) {
   if (!isAuthEnabled()) {
     return NextResponse.json(
       { error: { code: "auth_not_configured", message: "Set RELAY_AUTH_USERS to enable login" } },
+      { status: 503 }
+    );
+  }
+
+  const csrf = assertCsrf(req);
+  if (csrf) {
+    return NextResponse.json({ error: { code: csrf.code, message: csrf.message } }, { status: csrf.status });
+  }
+
+  try {
+    assertAuthSecretConfigured();
+  } catch (e) {
+    return NextResponse.json(
+      { error: { code: "auth_misconfigured", message: e instanceof Error ? e.message : String(e) } },
       { status: 503 }
     );
   }

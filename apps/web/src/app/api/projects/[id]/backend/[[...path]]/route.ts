@@ -1,17 +1,28 @@
 import { assertProjectAccess, accessDenied } from "@/lib/access";
+import { ensureProjectBackend } from "@/lib/project-backend";
 
 export const runtime = "nodejs";
 
 /**
- * Proxy Preview app API calls to the workspace Node backend (default :8787).
- * Avoids HTTPS→HTTP mixed-content blocks when Relay serves frontend/dist.
+ * Proxy Preview app API calls to this project's Express backend.
+ * Port is allocated per project; process is started on demand.
  */
 async function proxy(req: Request, ctx: { params: Promise<{ id: string; path?: string[] }> }) {
   const { id, path: parts } = await ctx.params;
   const access = assertProjectAccess(req, id);
   if (!access.ok) return accessDenied(access);
 
-  const port = Number(process.env.RELAY_PROJECT_API_PORT || 8787);
+  let port: number;
+  try {
+    port = await ensureProjectBackend(id);
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    return Response.json(
+      { error: `backend_unavailable: ${message}` },
+      { status: 502 }
+    );
+  }
+
   const suffix = (parts || []).join("/");
   const incoming = new URL(req.url);
   const target = `http://127.0.0.1:${port}/${suffix}${incoming.search}`;

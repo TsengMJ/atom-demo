@@ -18,9 +18,70 @@ type StartOpts = {
   onLog?: (line: string) => void;
 };
 
+function shouldIgnoreWatchPath(name: string): boolean {
+  const n = name.replace(/\\/g, "/");
+  // macOS often fires with null/empty — never treat as a source edit
+  if (!n) return true;
+  if (n.includes("node_modules") || n.startsWith("node_modules/")) return true;
+  if (n.includes("/dist/") || n.startsWith("dist/") || n === "dist") return true;
+  if (n.includes(".vite") || n.includes(".turbo")) return true;
+  // Seeded stock media lands here; rebuilding for every copy causes reload storms
+  if (n.includes("public/assets") || n.startsWith("public/assets")) return true;
+  return false;
+}
+
+/** Fingerprint source files so fallback polling only rebuilds on real edits. */
+function sourceFingerprint(frontendDir: string): string {
+  const roots = [
+    path.join(frontendDir, "src"),
+    path.join(frontendDir, "index.html"),
+    path.join(frontendDir, "package.json"),
+    path.join(frontendDir, "vite.config.ts"),
+    path.join(frontendDir, "vite.config.js"),
+  ];
+  const parts: string[] = [];
+  const walk = (p: string, depth: number) => {
+    if (depth > 8 || !fs.existsSync(p)) return;
+    let st: fs.Stats;
+    try {
+      st = fs.statSync(p);
+    } catch {
+      return;
+    }
+    if (st.isFile()) {
+      parts.push(`${p}:${st.mtimeMs}:${st.size}`);
+      return;
+    }
+    if (!st.isDirectory()) return;
+    let entries: string[] = [];
+    try {
+      entries = fs.readdirSync(p);
+    } catch {
+      return;
+    }
+    for (const name of entries) {
+      if (name === "node_modules" || name === "dist" || name.startsWith(".")) continue;
+      walk(path.join(p, name), depth + 1);
+    }
+  };
+  for (const r of roots) walk(r, 0);
+  parts.sort();
+  return parts.join("|");
+}
+
+function distFingerprint(workspacePath: string): string {
+  const index = path.join(workspacePath, "frontend", "dist", "index.html");
+  try {
+    const st = fs.statSync(index);
+    return `${st.mtimeMs}:${st.size}`;
+  } catch {
+    return "";
+  }
+}
+
 /**
- * During implement: watch frontend/ and rebuild → publish preview so the iframe hard-reloads.
- * Intermediate broken builds are OK — we still notify so the user sees change / errors.
+ * During implement: watch frontend source and rebuild → publish preview.
+ * Never blind-rebuild on empty watch events or a fixed timer.
  */
 export function startLivePreviewBuilder(opts: StartOpts): LivePreviewHandle {
   const debounceMs = opts.debounceMs ?? 1800;
@@ -31,6 +92,10 @@ export function startLivePreviewBuilder(opts: StartOpts): LivePreviewHandle {
   let installed = fs.existsSync(path.join(opts.workspacePath, "frontend", "node_modules"));
   let lastDistOk = hasFrontendDist(opts.workspacePath);
   let builds = 0;
+  const frontendDir = path.join(opts.workspacePath, "frontend");
+  let lastFingerprint = "";
+  let lastDistFp = distFingerprint(opts.workspacePath);
+  let lastNotifyAt = 0;
 
   const clearTimer = () => {
     if (timer) {
@@ -39,9 +104,13 @@ export function startLivePreviewBuilder(opts: StartOpts): LivePreviewHandle {
     }
   };
 
-  const notify = (ok: boolean, reason: string) => {
+  const notify = (ok: boolean, reason: string, force = false) => {
+    const now = Date.now();
+    // Coalesce iframe reloads — UI remounts/reloads on every preview event
+    if (!force && now - lastNotifyAt < 4000) return;
+    lastNotifyAt = now;
     publish(opts.projectId, "preview", {
-      rev: Date.now(),
+      rev: now,
       live: true,
       ok,
       reason,
@@ -58,6 +127,11 @@ export function startLivePreviewBuilder(opts: StartOpts): LivePreviewHandle {
     }
     if (!hasFrontendProject(opts.workspacePath)) return;
 
+    const beforeFp = sourceFingerprint(frontendDir);
+    if (beforeFp && beforeFp === lastFingerprint && lastDistOk) {
+      return;
+    }
+
     building = true;
     try {
       opts.onLog?.("live preview：偵測到前端變更，開始建置…");
@@ -68,26 +142,29 @@ export function startLivePreviewBuilder(opts: StartOpts): LivePreviewHandle {
         onLog: opts.onLog,
       });
       builds += 1;
+      lastFingerprint = sourceFingerprint(frontendDir);
+      const nextDistFp = distFingerprint(opts.workspacePath);
       if (result.ok) {
         installed = true;
         lastDistOk = true;
         opts.onLog?.(`live preview #${builds} 就緒`);
-        notify(true, "built");
+        if (nextDistFp && nextDistFp !== lastDistFp) {
+          lastDistFp = nextDistFp;
+          notify(true, "built");
+        }
       } else {
         opts.onLog?.(`live preview build 失敗：${result.message}`);
-        // Still hard-reload: last good dist may remain, or iframe shows error — both OK for UX
-        notify(lastDistOk, result.message);
       }
     } catch (e) {
       builds += 1;
       const msg = e instanceof Error ? e.message : String(e);
       opts.onLog?.(`live preview 例外：${msg}`);
-      notify(lastDistOk, msg);
     } finally {
       building = false;
       if (pending && !stopped && !opts.signal.aborted) {
         pending = false;
-        schedule();
+        const fp = sourceFingerprint(frontendDir);
+        if (fp && fp !== lastFingerprint) schedule();
       }
     }
   };
@@ -101,7 +178,6 @@ export function startLivePreviewBuilder(opts: StartOpts): LivePreviewHandle {
     }, debounceMs);
   };
 
-  const frontendDir = path.join(opts.workspacePath, "frontend");
   try {
     fs.mkdirSync(frontendDir, { recursive: true });
   } catch {
@@ -112,33 +188,31 @@ export function startLivePreviewBuilder(opts: StartOpts): LivePreviewHandle {
   const onFsEvent = (_event: string, filename: string | null) => {
     if (stopped || opts.signal.aborted) return;
     const name = filename || "";
-    if (!name) {
-      schedule();
-      return;
-    }
-    if (name.includes("node_modules") || name.includes(`${path.sep}dist${path.sep}`) || name.startsWith("dist")) {
-      return;
-    }
+    if (shouldIgnoreWatchPath(name)) return;
     schedule();
   };
 
   try {
     watcher = fs.watch(frontendDir, { recursive: true }, onFsEvent);
   } catch {
-    // Some platforms reject recursive watch — fall back to polling mtime below
     watcher = null;
   }
 
   const poll = setInterval(() => {
     if (stopped || opts.signal.aborted) return;
-    if (hasFrontendProject(opts.workspacePath)) schedule();
-  }, 3500);
+    if (!hasFrontendProject(opts.workspacePath)) return;
+    const fp = sourceFingerprint(frontendDir);
+    if (!fp || fp === lastFingerprint) return;
+    schedule();
+  }, 5000);
 
   const onAbort = () => stop();
   opts.signal.addEventListener("abort", onAbort);
 
-  // If scaffold already exists when implement starts, kick ASAP
-  if (hasFrontendProject(opts.workspacePath)) schedule();
+  if (hasFrontendProject(opts.workspacePath)) {
+    lastFingerprint = "";
+    schedule();
+  }
 
   function stop() {
     if (stopped) return;
@@ -155,7 +229,10 @@ export function startLivePreviewBuilder(opts: StartOpts): LivePreviewHandle {
   }
 
   return {
-    requestBuild: schedule,
+    requestBuild: () => {
+      lastFingerprint = "";
+      schedule();
+    },
     stop,
   };
 }

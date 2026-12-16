@@ -62,7 +62,7 @@ export function saveDb(db) {
 import cors from "cors";
 import { loadDb, saveDb } from "./store.mjs";
 
-const PORT = Number(process.env.PORT || 8787);
+const PORT = Number(process.env.PORT || process.env.RELAY_BACKEND_PORT || 8787);
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: "1mb" }));
@@ -124,7 +124,8 @@ npm install
 npm run dev
 \`\`\`
 
-Default: \`http://127.0.0.1:8787\`
+Listen on \`process.env.PORT\` (Relay allocates a per-project port and proxies
+\`/api/projects/:id/backend\`). Local fallback only: \`http://127.0.0.1:$PORT\`.
 - \`GET /health\`
 - \`GET /api/meta\`
 - \`GET|POST /api/items\`

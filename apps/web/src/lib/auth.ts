@@ -27,8 +27,30 @@ type SessionPayload = {
 const DAY_MS = 24 * 60 * 60 * 1000;
 const SESSION_TTL_MS = 7 * DAY_MS;
 
+const WEAK_AUTH_SECRETS = new Set([
+  "",
+  "relay-dev-secret-change-me",
+  "change-me",
+  "change-me-in-prod",
+]);
+
+/**
+ * When RELAY_AUTH_USERS is set, require a strong RELAY_AUTH_SECRET (industry fail-fast).
+ * Weak/default secrets must not mint or verify sessions.
+ */
+export function assertAuthSecretConfigured(): void {
+  if (!isAuthEnabled()) return;
+  const s = (process.env.RELAY_AUTH_SECRET || "").trim();
+  if (!s || WEAK_AUTH_SECRETS.has(s) || s.length < 16) {
+    throw new Error(
+      "RELAY_AUTH_SECRET must be a strong secret (≥16 chars, not a placeholder) when RELAY_AUTH_USERS is enabled"
+    );
+  }
+}
+
 function authSecret(): string {
-  return process.env.RELAY_AUTH_SECRET || "relay-dev-secret-change-me";
+  assertAuthSecretConfigured();
+  return (process.env.RELAY_AUTH_SECRET || "").trim();
 }
 
 function hashPassword(password: string): string {

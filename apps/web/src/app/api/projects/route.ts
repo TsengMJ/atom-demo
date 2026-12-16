@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { createProject, listProjects, toPublicProject } from "@/lib/projects";
 import { ensureVisitorId, visitorCookieHeader } from "@/lib/visitor";
 import { isAuthEnabled, readSessionUserId } from "@/lib/auth";
+import { assertCsrf, accessDenied } from "@/lib/access";
 
 export const runtime = "nodejs";
 
@@ -21,6 +22,9 @@ export async function GET(req: Request) {
 }
 
 export async function POST(req: Request) {
+  const csrf = assertCsrf(req);
+  if (csrf) return accessDenied(csrf);
+
   const body = await req.json().catch(() => ({}));
 
   if (isAuthEnabled()) {

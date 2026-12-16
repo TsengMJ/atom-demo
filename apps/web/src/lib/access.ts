@@ -87,8 +87,53 @@ export function accessDenied(err: AccessErr) {
   return Response.json({ error: { code: err.code, message: err.message } }, { status: err.status });
 }
 
+/**
+ * CSRF defense for cookie-authenticated mutations: when browser sends Origin,
+ * it must match this Host or RELAY_PUBLIC_ORIGIN. Missing Origin (curl/CLI) allowed.
+ */
+export function assertCsrf(req: Request): AccessErr | null {
+  const method = req.method.toUpperCase();
+  if (method === "GET" || method === "HEAD" || method === "OPTIONS") return null;
+
+  const origin = req.headers.get("origin");
+  if (!origin) return null;
+
+  const host = req.headers.get("host");
+  const allowed: string[] = [];
+  if (host) {
+    allowed.push(`https://${host}`, `http://${host}`);
+  }
+  const pub = (process.env.RELAY_PUBLIC_ORIGIN || "").trim().replace(/\/$/, "");
+  if (pub) allowed.push(pub);
+
+  try {
+    const o = new URL(origin);
+    const ok = allowed.some((a) => {
+      try {
+        const u = new URL(a);
+        return u.protocol === o.protocol && u.host === o.host;
+      } catch {
+        return false;
+      }
+    });
+    if (ok) return null;
+  } catch {
+    /* fall through */
+  }
+
+  return {
+    ok: false,
+    status: 403,
+    code: "csrf_rejected",
+    message: "Origin does not match host",
+  };
+}
+
 /** Mutations require owner (or legacy); share tokens are read-only (FR-017 / US0 AS6). */
 export function assertOwnerWrite(req: Request, projectId: string): AccessOk | AccessErr {
+  const csrf = assertCsrf(req);
+  if (csrf) return csrf;
+
   const access = assertProjectAccess(req, projectId);
   if (!access.ok) return access;
   if (access.via === "share") {

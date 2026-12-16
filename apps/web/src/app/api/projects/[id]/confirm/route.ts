@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { confirmRun } from "@/lib/projects";
-import { assertOwnerWrite, accessDenied } from "@/lib/access";
+import { assertOwnerWrite, accessDenied, readActorId } from "@/lib/access";
 import { clientIp, limitExpensive, tryAcquireRunSlot } from "@/lib/rate-limit";
 
 export const runtime = "nodejs";
@@ -22,12 +22,16 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
   }
 
   try {
-    return NextResponse.json(confirmRun(id, { onImplementDone: slot.release }));
+    return NextResponse.json(
+      confirmRun(id, { onImplementDone: slot.release, actorId: readActorId(req) })
+    );
   } catch (e) {
     slot.release();
+    const err = e as Error & { code?: string };
+    const status = err.code === "busy" ? 409 : 400;
     return NextResponse.json(
-      { error: { code: "error", message: e instanceof Error ? e.message : String(e) } },
-      { status: 400 }
+      { error: { code: err.code || "error", message: err.message } },
+      { status }
     );
   }
 }

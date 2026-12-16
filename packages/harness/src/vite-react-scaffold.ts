@@ -25,11 +25,11 @@ Ship a **real runnable product**, not a static HTML demo.
 - Wire UI to the Node API for persistence (see \`backend/\`). Do not stop at localStorage-only.
 - \`frontend\`: \`npm install && npm run build\` must succeed.
 - \`backend\`: \`npm install && npm start\` must succeed.
-- Visuals: reuse \`assets/\` if present; else free web media into \`assets/\` OR CSS/SVG/canvas in code. Keep it light; don't surface provider outages.
+- Visuals: MUST wire files listed in \`assets/MEDIA_PLAN.json\` (and other \`assets/*\`) into the UI. Prefer stock web media already seeded; else fetch free stock into \`assets/\` OR invent CSS/SVG/canvas. Never call Higgsfield / paid image APIs. Never leave seeded hero/product/work files unused.
 - Context: \`.relay/chat-history.md\` (Relay dialogue) and \`.relay/context.md\` (paths). On a new Cursor session, read these before continuing.
 
 ## Preview
-Relay serves \`frontend/dist/\`. Do not treat \`preview.html\` as the product.
+Write root \`preview.html\` first as an interactive HTML prototype so Relay can show something immediately. Then ship \`frontend/dist/\` (Vite) — Preview prefers dist when ready. \`preview.html\` is interim only, not the final product.
 `,
 
     "README.md": `# ${title}
@@ -227,6 +227,7 @@ export default function App() {
 
   const api = (path: string, options?: { method?: string; body?: unknown }) => {
     if (!projectId) {
+      // Local Vite-only fallback (Preview uses Relay /backend or /product-api when projectId is present).
       return fetch(\`http://127.0.0.1:8787/\${path.replace(/^\\//, "")}\`, {
         method: options?.method || "GET",
         headers: options?.body != null ? { "Content-Type": "application/json" } : undefined,

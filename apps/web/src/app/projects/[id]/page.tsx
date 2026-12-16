@@ -309,8 +309,13 @@ export default function ProjectWorkspacePage() {
           scheduleReload();
         }
         if (payload.event === "preview") {
-          setPreviewRev((n) => n + 1);
-          setFilesRev((n) => n + 1);
+          // Debounce hard reload — live builds can publish bursts; remounting iframe each time feels like endless refresh.
+          const w = window as Window & { __relayPreviewReloadTimer?: number };
+          if (w.__relayPreviewReloadTimer) window.clearTimeout(w.__relayPreviewReloadTimer);
+          w.__relayPreviewReloadTimer = window.setTimeout(() => {
+            setPreviewRev((n) => n + 1);
+            setFilesRev((n) => n + 1);
+          }, 3500);
         }
         if (payload.event === "run_status") setFilesRev((n) => n + 1);
         if (payload.event === "attempt" && data?.type === "attempt_started" && data?.attemptNo > 1) {
@@ -335,7 +340,8 @@ export default function ProjectWorkspacePage() {
     return () => clearInterval(t);
   }, [bootstrapped, clarifyPending, load]);
 
-  // While implementing: refresh Code tree + re-probe Preview (live builds publish too; this is a safety net)
+  // While implementing: refresh Code tree. Preview remounts only on SSE `preview` events —
+  // do NOT bump previewRev on a timer (that hard-reloads the iframe and causes flicker).
   useEffect(() => {
     const running =
       project?.status === "running" ||
@@ -345,7 +351,6 @@ export default function ProjectWorkspacePage() {
     if (!bootstrapped || !running) return;
     const t = setInterval(() => {
       if (panel === "code") setFilesRev((n) => n + 1);
-      if (panel === "preview") setPreviewRev((n) => n + 1);
     }, 2500);
     return () => clearInterval(t);
   }, [bootstrapped, project?.status, statusNote, panel]);
@@ -395,6 +400,8 @@ export default function ProjectWorkspacePage() {
 
   // Preview: prefer Vite dist via /app; legacy HTML shell via opaque blob (2B).
   // Show existing dist even during awaiting_confirm / draft — don't blank a half-built app.
+  // Do NOT depend on statusNote/hasAppDist here — SSE load() refreshes those constantly and
+  // would re-resolve src / remount the iframe (looks like endless reload).
   useEffect(() => {
     let cancelled = false;
     const blockEmptyShell = (statusNote === "draft" || statusNote === "awaiting_confirm") && !hasAppDist;
@@ -424,8 +431,8 @@ export default function ProjectWorkspacePage() {
         if (cancelled) return;
         if (appProbe.ok) {
           revokeBlob();
-          setHasAppDist(true);
-          setPreviewSrc(appUrl);
+          setHasAppDist((prev) => (prev ? prev : true));
+          setPreviewSrc((prev) => (prev === appUrl ? prev : appUrl));
           return;
         }
 
@@ -439,7 +446,8 @@ export default function ProjectWorkspacePage() {
           if (meta.mode === "app" && meta.path) {
             revokeBlob();
             const path = meta.path.endsWith("/") ? `${meta.path}index.html` : meta.path;
-            setPreviewSrc(`${path}?r=${previewRev}${shareQ}`);
+            const next = `${path}?r=${previewRev}${shareQ}`;
+            setPreviewSrc((prev) => (prev === next ? prev : next));
           } else {
             setPreviewSrc(null);
           }
@@ -465,7 +473,7 @@ export default function ProjectWorkspacePage() {
     return () => {
       cancelled = true;
     };
-  }, [id, previewRev, statusNote, panel, hasAppDist, project?.share_token]);
+  }, [id, previewRev, panel, project?.share_token, statusNote, hasAppDist]);
 
   // Parent proxies preview API calls (opaque iframe cannot use cookies/same-origin fetch)
   useEffect(() => {
@@ -513,8 +521,9 @@ export default function ProjectWorkspacePage() {
         return;
       }
       setComposer("");
+      // Soft-steer: follow-ups while a Cursor turn is running — no alert, just refresh timeline
       if (data.needsIntentConfirm && data.messageId) setPendingConfirmId(data.messageId);
-      else if (!data.classifying) setPendingConfirmId(null);
+      else if (!data.classifying && !data.steered) setPendingConfirmId(null);
       await load();
     } finally {
       setBusy(false);
@@ -1033,8 +1042,8 @@ export default function ProjectWorkspacePage() {
                         {hasProductCode
                           ? "點「接續現有程式碼建置」會從現有 workspace 接續；不會重頭對齊。"
                           : statusNote === "awaiting_confirm"
-                            ? "直接回覆客製細節，確認後開始建置；前端一寫入 Preview 就會開始更新。"
-                            : "確認建置後，前端一出現就會盡快顯示在這裡。"}
+                            ? "直接回覆客製細節，確認後會先出 HTML 原型，再繼續正式開發。"
+                            : "確認後會先寫 preview.html 原型，Preview 立刻有畫面。"}
                       </p>
                     </div>
                   </div>
@@ -1058,20 +1067,20 @@ export default function ProjectWorkspacePage() {
                             />
                           </svg>
                           <p className="mt-4 text-sm font-medium text-neutral-700">正在等前端產出…</p>
-                          <p className="mt-1 text-xs text-neutral-500">寫入 frontend 後會自動建置並硬重新整理 Preview</p>
+                          <p className="mt-1 text-xs text-neutral-500">寫入後會建置；Preview 僅在產物變更時更新，不會一直重載</p>
                         </>
                       )}
                     </div>
                   </div>
                 ) : (
                   <iframe
-                    key={previewRev}
                     ref={previewIframeRef}
                     title="preview"
                     src={previewSrc}
                     className="h-full w-full border-0 bg-white"
                     // allow-same-origin: Vite app needs cookies + localStorage under /app/.
                     // Generated preview is project-scoped; still omit allow-top-navigation.
+                    // No key={previewRev}: remounting the iframe on every rev felt like endless reload.
                     sandbox="allow-scripts allow-forms allow-same-origin"
                   />
                 )}

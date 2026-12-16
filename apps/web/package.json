@@ -8,6 +8,7 @@
     "start": "node ../../scripts/https-next-start.mjs",
     "start:http": "next start --port 3001",
     "lint": "next lint",
+    "test": "vitest run",
     "db:migrate": "node --import tsx ../../scripts/migrate.mjs"
   },
   "dependencies": {
@@ -31,6 +32,7 @@
     "eslint": "^9",
     "eslint-config-next": "15.1.0",
     "@eslint/eslintrc": "^3",
-    "@types/better-sqlite3": "^7.6.12"
+    "@types/better-sqlite3": "^7.6.12",
+    "vitest": "^5.1.2"
   }
 }

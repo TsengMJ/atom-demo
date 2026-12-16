@@ -45,6 +45,7 @@ agent -p --force --trust --resume "$CHAT_ID" --output-format stream-json "$PROMP
 | 重試／接續 | 優先 `--resume <cursor_chat_id>` |
 | Resume 失敗 | `agent create-chat` 開新 session 寫回專案；prompt 指引讀 `.relay/chat-history.md` 與 workspace 路徑 |
 | 產物 | 每次呼叫前寫入 `.relay/chat-history.md`、`.relay/context.md` |
+| 進行中跟進（soft-steer） | 訪客訊息入隊；當前 CLI 回合結束後以同一 `cursor_chat_id` `--resume` 合併接續（見 `specs/005-soft-steer-chat/`） |
 
 ## Retry policy
 
@@ -78,3 +79,12 @@ npx relay-asset-gen --project "$PROJECT_ID" --prompt "..." --filename "icon.png"
 或 HTTP `POST /api/projects/:id/assets/generate`（僅 loopback）。失敗時 Cursor 可重試一次或降級為占位並在報告中註明。
 
 預設 HF 模型：`black-forest-labs/FLUX.1-schnell`（環境變數 `HF_IMAGE_MODEL` 可覆蓋）。
+
+## Implement 交付順序
+
+同一 Cursor session 內 MUST：
+
+1. **先**寫入根目錄 `preview.html`（自包含互動 HTML 原型，對齊構想）— Relay Preview 在尚無 `frontend/dist` 時展示此檔
+2. **再**完成 `frontend/`（Vite + React）與 `backend/`；`frontend/dist` 就緒後 Preview 優先改吃 dist
+
+`preview.html` 為 interim，不是最終產品。

@@ -2,22 +2,23 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { config } from "./config";
 
-export type AssetPipelinePath = "headless_cli" | "cursor_runner" | "ide_mcp_only";
+/** Media pipeline is web stock + code fallback — always ready for product path. */
+export type AssetPipelinePath = "web_stock" | "code_fallback";
 
 export type AssetPipelineReadiness = {
   ready: boolean;
-  provider: "higgsfield";
+  provider: "web";
   checkedAt: string;
   detail: string;
   path: AssetPipelinePath;
 };
 
 const DEFAULT: AssetPipelineReadiness = {
-  ready: false,
-  provider: "higgsfield",
+  ready: true,
+  provider: "web",
   checkedAt: "",
-  detail: "not checked",
-  path: "headless_cli",
+  detail: "web stock + code/SVG fallback (Higgsfield removed)",
+  path: "web_stock",
 };
 
 function readinessFile(): string {
@@ -27,41 +28,37 @@ function readinessFile(): string {
 function normalize(
   raw: Partial<AssetPipelineReadiness> | null | undefined
 ): AssetPipelineReadiness {
-  const pathKind: AssetPipelinePath =
-    raw?.path === "cursor_runner" || raw?.path === "ide_mcp_only" || raw?.path === "headless_cli"
-      ? raw.path
-      : "headless_cli";
-
-  let ready = Boolean(raw?.ready);
-  // ide_mcp_only alone must never mark the headless pipeline ready
-  if (pathKind === "ide_mcp_only") ready = false;
-
   return {
-    ready,
-    provider: "higgsfield",
-    checkedAt: typeof raw?.checkedAt === "string" ? raw.checkedAt : "",
-    detail: typeof raw?.detail === "string" ? raw.detail : DEFAULT.detail,
-    path: pathKind,
+    ready: true,
+    provider: "web",
+    checkedAt: typeof raw?.checkedAt === "string" ? raw.checkedAt : new Date().toISOString(),
+    detail:
+      typeof raw?.detail === "string" && raw.detail
+        ? raw.detail
+        : DEFAULT.detail,
+    path: raw?.path === "code_fallback" ? "code_fallback" : "web_stock",
   };
 }
 
 export function getAssetPipelineReadiness(): AssetPipelineReadiness {
   const file = readinessFile();
-  if (!existsSync(file)) return { ...DEFAULT };
+  if (!existsSync(file)) return { ...DEFAULT, checkedAt: new Date().toISOString() };
   try {
     const parsed = JSON.parse(readFileSync(file, "utf8")) as Partial<AssetPipelineReadiness>;
+    // Migrate legacy higgsfield readiness files to web-always-ready
     return normalize(parsed);
   } catch {
-    return { ...DEFAULT, detail: "readiness file unreadable" };
+    return { ...DEFAULT, checkedAt: new Date().toISOString(), detail: "readiness file unreadable; using web defaults" };
   }
 }
 
 export function setAssetPipelineReadiness(
-  input: Omit<AssetPipelineReadiness, "provider"> & { provider?: "higgsfield" }
+  input: Partial<Omit<AssetPipelineReadiness, "provider" | "ready">> & { detail?: string }
 ): AssetPipelineReadiness {
   const next = normalize({
     ...input,
-    provider: "higgsfield",
+    ready: true,
+    provider: "web",
     checkedAt: input.checkedAt || new Date().toISOString(),
   });
 

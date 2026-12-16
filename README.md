@@ -1,13 +1,13 @@
 # Relay — Atoms Demo
 
-構想 → 對話對齊 → 實現 → Preview。產圖正式主路徑為 **Higgsfield**；Hugging Face 僅標示後備。實現層支援自動重試。
+構想 → 對話對齊 → 實現 → Preview。視覺素材走 **免費網路圖／影片**（或 SVG／程式生成）；**不再使用 Higgsfield**。實現層支援自動重試。每專案 Express 使用獨立埠，Preview `/backend` 不會互相撞車。
 
 ## Quick start
 
 ```bash
 cp .env.example .env
 # 本機已登入 Cursor 時直接呼叫 `agent` CLI（不必配 CURSOR_API_KEY）
-# 離線 UI demo 才設 RELAY_MOCK_CURSOR=1；產圖 mock：RELAY_MOCK_HF=1
+# 離線 UI demo 才設 RELAY_MOCK_CURSOR=1；略過下載改 SVG：RELAY_MOCK_MEDIA=1
 pnpm install
 make up          # 一次啟動 web + tunnel；若埠／服務已佔用會先停再啟
 # make down      # 停止
@@ -43,25 +43,11 @@ RELAY_AUTH_USERS='[
 
 ## 002 迭代
 
-見 `specs/002-chat-first-vitality/`（空白態＋意圖判定＋Higgsfield）。驗證步驟：`specs/002-chat-first-vitality/quickstart.md`。
+見 `specs/002-chat-first-vitality/`（空白態＋意圖判定＋媒體）。驗證步驟：`specs/002-chat-first-vitality/quickstart.md`。
 
-### Higgsfield 就緒自檢
+### 媒體管線（web／code）
 
-1. Cursor Marketplace：安裝／登入 Higgsfield（互動驗證可選）。
-2. Relay 執行主機：安裝 CLI 並登入（若 headless 需要）：
-   ```bash
-   npm i -g @higgsfield/cli
-   higgsfield auth login
-   ```
-3. 跑：
-   ```bash
-   bash scripts/higgsfield-smoke.sh
-   ```
-4. 用 Cursor×Higgsfield 在某專案 `workspaces/*/assets/` 產出**非占位**圖片後：
-   ```bash
-   bash scripts/higgsfield-smoke.sh --mark-ready
-   ```
-5. 檢查 `data/asset-pipeline-readiness.json`（或本機 `GET /api/ops/asset-pipeline`）：`ready=true`。未就緒時建置仍可跑，但產圖會標示 mock／後備，**不得**宣稱為 Higgsfield 成功。
+建置前會依 starter 類型寫入 `assets/MEDIA_PLAN.json` 並下載免費靜態圖（Landing／訂位另含短影片）；失敗則 SVG／程式占位。Agent prompt 強制綁定這些檔名。`GET /api/ops/asset-pipeline` 的 `provider` 為 `web`（恆可就緒）。
 
 ## 評測主路徑
 
@@ -76,7 +62,7 @@ RELAY_AUTH_USERS='[
 | 做了 | 沒做（刻意） |
 |------|-------------|
 | Confirm gate、Mike／Alex 時間軸、意圖判定 | Publish／stage rail |
-| 實現自動重試、Higgsfield 主路徑敘事、Preview／Code／Assets | Assets 上傳／播放必做 |
+| 實現自動重試、web／code 媒體計劃、Preview／Code／Assets、每專案 backend 埠 | Assets 上傳必做；Higgsfield |
 | ChatGPT 式 Home／rail／設定、邀請碼或帳密入場 | 自助註冊／OAuth／SSO |
 | Owner／Share 存取、blob Preview 隔離、IP 速率／並發上限 | 正式帳號體系／分散式限流 |
 

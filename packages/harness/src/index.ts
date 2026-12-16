@@ -115,7 +115,8 @@ Detected for this idea: frontend=${stack.frontend}, backend=${stack.backend}.
 - Persist via the Node API (\`backend/\`) — not only Relay preview-data or localStorage.
 - \`cd frontend && npm install && npm run build\` must succeed.
 - \`cd backend && npm install && npm start\` must succeed.
-- Do **not** treat \`preview.html\` as the product.
+- First write root \`preview.html\` as an interactive HTML prototype (interim Preview).
+- Then ship Vite \`frontend/dist/\` as the real product — do not stop at the HTML prototype.
 `;
 
   return { files, assetNote: "Call relay-asset-gen for icon.png" };
