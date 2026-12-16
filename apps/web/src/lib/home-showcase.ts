@@ -14,14 +14,14 @@ export const HOME_SHOWCASE_SLOTS: ShowcaseSlot[] = [
     poster:
       "https://images.unsplash.com/photo-1511707171634-5f897ff02aa9?auto=format&fit=crop&w=800&q=80",
     zh: {
-      tag: "3C 電商頁",
+      tag: "3C 旗艦店",
       title: "手機產品特寫",
-      sub: "商品圖／規格感 · 對應加購流程",
+      sub: "圖庫／規格 · 迷你購物車",
     },
     en: {
-      tag: "3C product page",
+      tag: "3C flagship store",
       title: "Smartphone product close-up",
-      sub: "Images & specs · add to cart",
+      sub: "Gallery · specs · mini-cart",
     },
   },
   {
@@ -30,14 +30,14 @@ export const HOME_SHOWCASE_SLOTS: ShowcaseSlot[] = [
     poster:
       "https://images.pexels.com/videos/9997960/911----9997960.jpeg?auto=compress&cs=tinysrgb&h=900&w=600",
     zh: {
-      tag: "車商 Landing",
+      tag: "車商賞車頁",
       title: "車商展廳實拍",
-      sub: "Hero 主視覺 · 賞車／諮詢 CTA",
+      sub: "展間質感 · 車款與賞車表單",
     },
     en: {
-      tag: "Auto dealer landing",
+      tag: "Dealer test-drive page",
       title: "Dealership showroom",
-      sub: "Hero visual · inquiry CTA",
+      sub: "Showroom density · inquiry form",
     },
   },
   {
@@ -46,14 +46,14 @@ export const HOME_SHOWCASE_SLOTS: ShowcaseSlot[] = [
     poster:
       "https://images.unsplash.com/photo-1517248135467-4c7edcad34c4?auto=format&fit=crop&w=800&q=80",
     zh: {
-      tag: "餐廳訂位",
+      tag: "食堂訂位頁",
       title: "餐廳餐桌實景",
-      sub: "訂位情境 · 時段／人數留存",
+      sub: "氛圍頁 · 時段與滿額狀態",
     },
     en: {
-      tag: "Restaurant booking",
+      tag: "Kitchen booking page",
       title: "Restaurant table scene",
-      sub: "Reservation · party size & slots",
+      sub: "Atmosphere · slots & full states",
     },
   },
   {
@@ -62,14 +62,14 @@ export const HOME_SHOWCASE_SLOTS: ShowcaseSlot[] = [
     poster:
       "https://images.unsplash.com/photo-1545235617-9465d2a55698?auto=format&fit=crop&w=800&q=80",
     zh: {
-      tag: "作品集",
+      tag: "設計師作品集",
       title: "翻閱作品集畫面",
-      sub: "封面／列表／簡介可讀寫",
+      sub: "案例網格 · 詳情可讀寫",
     },
     en: {
-      tag: "Portfolio",
+      tag: "Designer portfolio",
       title: "Browsing a portfolio",
-      sub: "Cover · list · writable blurbs",
+      sub: "Case grid · detail CRUD",
     },
   },
 ];

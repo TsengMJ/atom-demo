@@ -737,7 +737,6 @@ function appendLiveStep(steps: { text: string }[], text: string): boolean {
     let body = delta.replace(/^\s+/, "");
     if (body.length > 480) body = `${body.slice(0, 477)}…`;
     steps.push({ text: `${THINK_PREFIX}${body}` });
-    if (steps.length > 40) steps.splice(0, steps.length - 40);
     return true;
   }
 
@@ -746,7 +745,6 @@ function appendLiveStep(steps: { text: string }[], text: string): boolean {
   const clipped = t.length > 240 ? `${t.slice(0, 237)}…` : t;
   if (steps.length && steps[steps.length - 1]!.text === clipped) return false;
   steps.push({ text: clipped });
-  if (steps.length > 40) steps.splice(0, steps.length - 40);
   return true;
 }
 
@@ -1647,7 +1645,7 @@ async function runClarifyFollowUp(
       ack: true,
       via,
       live: false,
-      steps: steps.slice(-8).map((s) => ({ text: s.text })),
+      steps: steps.map((s) => ({ text: s.text })),
       processed: steps.length,
     },
   });
@@ -1809,7 +1807,7 @@ async function runClarifyPass(projectId: string, runId: string, idea: string, pr
       stage: "questions",
       via,
       live: false,
-      steps: steps.slice(-12).map((s) => ({ text: s.text })),
+      steps: steps.map((s) => ({ text: s.text })),
       processed: steps.length,
     },
   });
